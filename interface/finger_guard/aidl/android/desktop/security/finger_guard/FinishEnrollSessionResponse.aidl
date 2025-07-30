@@ -14,23 +14,21 @@
  * limitations under the License.
  */
 
-package android.desktop.security.fingerguard;
+package android.desktop.security.finger_guard;
 
-parcelable PrepareEnrollSessionResponse {
-    // The session counter monotonically increases.
-    long sessionCounter;
-    // Random nonce.
-    byte[32] nonce;
+parcelable FinishEnrollSessionResponse {
     /**
      * The MAC is a 32 bytes HMAC-SHA256 with the session key over the
      * following string:
-     *         nonce || user_id || ta_name || "enroll" || session_counter
+     *         nonce || user_id || ta_name || "enroll finish"
      *
-     * where ``||'' represents concatenation; user_id is an unsigned integer
-     * from the input of PrepareEnrollSession, ta_name is the public name
-     * identifying the FingerGuard TA, i.e. "fingerguard".
+     * where ``||'' represents concatenation; nonce and user_id are
+     * from the input of FinishEnrollSession, ta_name is the public name
+     * identifying the FingerGuard TA, i.e. "finger_guard".
+     *
+     * If the EnrollmentResult has a false |enrolled| bit, i.e. the enrollment
+     * is either canceled or failed, return a empty MAC.
      */
     byte[] mac;
 }
-
 

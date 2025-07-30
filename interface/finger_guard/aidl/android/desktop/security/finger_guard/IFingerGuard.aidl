@@ -14,17 +14,18 @@
  * limitations under the License.
  */
 
-package android.desktop.security.fingerguard;
+package android.desktop.security.finger_guard;
 
-import android.desktop.security.fingerguard.AuthenticationResult;
-import android.desktop.security.fingerguard.EnrollmentResult;
-import android.desktop.security.fingerguard.HandshakeResponse;
-import android.desktop.security.fingerguard.LockoutStatus;
-import android.desktop.security.fingerguard.PrepareAuthSessionResponse;
-import android.desktop.security.fingerguard.PrepareEnrollSessionResponse;
-import android.desktop.security.fingerguard.SensorUserPair;
-import android.desktop.security.fingerguard.SessionResponse;
-import android.desktop.security.fingerguard.HardwareAuthToken;
+import android.desktop.security.finger_guard.AuthenticationResult;
+import android.desktop.security.finger_guard.EnrollmentResult;
+import android.desktop.security.finger_guard.FinishEnrollSessionResponse;
+import android.desktop.security.finger_guard.HandshakeResponse;
+import android.desktop.security.finger_guard.LockoutStatus;
+import android.desktop.security.finger_guard.PrepareAuthSessionResponse;
+import android.desktop.security.finger_guard.PrepareEnrollSessionResponse;
+import android.desktop.security.finger_guard.SensorUserPair;
+import android.desktop.security.finger_guard.SessionResponse;
+import android.desktop.security.finger_guard.HardwareAuthToken;
 
 interface IFingerGuard {
     /**
@@ -61,27 +62,27 @@ interface IFingerGuard {
     long revokeChallenge(in SensorUserPair sensorUserPair, long challenge);
     /**
      * Create an enroll session for a given pair of (sensor, user).
-     * A nonce and a session counter will be returned, along with the
-     * associated MAC. The details of the MAC computation is up to the
-     * agreement between FingerGuard and its client.
+     * A MAC over the user id and the nonce will be returned.
      *
-     * The challenge in the provided HAT must match the recorded challenge for
-     * the same (senor, user) pair and must not exceeds the timeout.
+     * The challenge in the provided HAT must match a previously generated
+     * challenge for the same (senor, user) pair and must not exceeds the
+     * timeout.
      */
-    PrepareEnrollSessionResponse prepareEnrollSession(in SensorUserPair sensorUserPair, in HardwareAuthToken hat);
+    PrepareEnrollSessionResponse prepareEnrollSession(in SensorUserPair sensorUserPair, in HardwareAuthToken hat, in byte[] nonce);
     /**
      * Finish a created enroll session.
+     * A MAC over the user id and the nonce will be returned.
      * The associated AuthenticatorID will be updated with a successful
      * enrollment.
      */
-    void finishEnrollSession(in SensorUserPair sensorUserPair, in EnrollmentResult result);
+    FinishEnrollSessionResponse finishEnrollSession(in SensorUserPair sensorUserPair, in EnrollmentResult result, in byte[] nonce);
     /**
      * Create an auth session for a given pair of (sensor, user).
-     * A nonce and a session counter will be returned, along with the
-     * associated MAC. The details of the MAC computation is up to the
-     * agreement between FingerGuard and its client.
+     * A MAC over the user id and the nonce will be returned.
+     * |hatChallenge| should be returned in the HardwareAuthToken when the
+     * authentication succeeds.
      */
-    PrepareAuthSessionResponse prepareAuthSession(in SensorUserPair sensorUserPair, in long challenge);
+    PrepareAuthSessionResponse prepareAuthSession(in SensorUserPair sensorUserPair, in long hatChallenge, in byte[] nonce);
     /**
      * Finish a created auth session.
      * If the authentication succeeds, return a valid auth token contains

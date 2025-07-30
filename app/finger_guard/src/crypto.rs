@@ -20,9 +20,10 @@ use crate::aidl::ExportToAidl;
 use crate::error::{ServiceError, ServiceResult};
 use crate::hat::SignedHat;
 use crate::rng;
-use crate::storage::{SensorSessionCounter, SensorStateIndex};
-use fingerguard_api::aidl::{
-    HandshakeResponse::HandshakeResponse, PrepareAuthSessionResponse::PrepareAuthSessionResponse,
+use crate::storage::SensorStateIndex;
+use finger_guard_api::aidl::{
+    FinishEnrollSessionResponse::FinishEnrollSessionResponse, HandshakeResponse::HandshakeResponse,
+    PrepareAuthSessionResponse::PrepareAuthSessionResponse,
     PrepareEnrollSessionResponse::PrepareEnrollSessionResponse, SessionResponse::SessionResponse,
 };
 use openssl::bn::BigNumContext;
@@ -34,6 +35,16 @@ use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private, Public};
 use openssl::symm::Cipher;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+// Extend Result with a function that can map openssl errors to service errors.
+pub trait MapOpenSslErrExt<T> {
+    fn wrap_openssl_err(self, msg: &'static str) -> ServiceResult<T>;
+}
+impl<T> MapOpenSslErrExt<T> for Result<T, openssl::error::ErrorStack> {
+    fn wrap_openssl_err(self, msg: &'static str) -> ServiceResult<T> {
+        self.map_err(|e| ServiceError::OpenSsl(msg, Box::new(e)))
+    }
+}
 
 /// Create a type to represent a fixed-size chunk of binary data.
 ///
@@ -98,11 +109,6 @@ impl ExportToAidl<PrepareAuthSessionResponse> for Nonce {
         out.nonce = self.bytes;
     }
 }
-impl ExportToAidl<PrepareEnrollSessionResponse> for Nonce {
-    fn export(&self, out: &mut PrepareEnrollSessionResponse) {
-        out.nonce = self.bytes;
-    }
-}
 impl HmacSignable for Nonce {
     fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()> {
         generator.update(&self.bytes)
@@ -158,7 +164,7 @@ pub fn perform_ecdh(
         let pk = pk_deriver.derive_to_vec()?;
         Ok(pk)
     })()
-    .map_err(|e| ServiceError::OpenSsl("failed to derive pk", e))?;
+    .wrap_openssl_err("failed to derive pk")?;
     // Convert the resulting key object into a Key instance.
     let len = pk.len();
     Ok(Key {
@@ -205,7 +211,7 @@ pub fn decrypt_aes256_gcm(
         data,
         tag,
     )
-    .map_err(|e| ServiceError::OpenSsl("decryption operation failed", e))?;
+    .wrap_openssl_err("decryption operation failed")?;
     let len = secret.len();
     Ok(Secret {
         bytes: secret.try_into().map_err(|_| ServiceError::BufferSizeMismatch {
@@ -218,14 +224,14 @@ pub fn decrypt_aes256_gcm(
 
 /// The sender of a message.
 pub enum MessageSender {
-    FINGERGUARD,
-    FPMCU,
+    FingerGuard,
+    Fpmcu,
 }
 impl HmacSignable for MessageSender {
     fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()> {
         let name: &[u8] = match self {
-            MessageSender::FINGERGUARD => b"fingerguard",
-            MessageSender::FPMCU => b"fpmcu",
+            MessageSender::FingerGuard => b"finger_guard",
+            MessageSender::Fpmcu => b"fpmcu",
         };
         generator.update(name)
     }
@@ -233,14 +239,16 @@ impl HmacSignable for MessageSender {
 
 /// The operation this session is performing.
 pub enum SensorSessionType {
-    ENROLL,
-    AUTH,
+    Enroll,
+    EnrollFinish,
+    Auth,
 }
 impl HmacSignable for SensorSessionType {
     fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()> {
         let name: &[u8] = match self {
-            SensorSessionType::ENROLL => b"enroll",
-            SensorSessionType::AUTH => b"auth",
+            SensorSessionType::Enroll => b"enroll",
+            SensorSessionType::EnrollFinish => b"enroll_finish",
+            SensorSessionType::Auth => b"auth",
         };
         generator.update(name)
     }
@@ -274,6 +282,11 @@ impl ExportToAidl<PrepareEnrollSessionResponse> for Hmac {
         out.mac = self.bytes.to_vec();
     }
 }
+impl ExportToAidl<FinishEnrollSessionResponse> for Hmac {
+    fn export(&self, out: &mut FinishEnrollSessionResponse) {
+        out.mac = self.bytes.to_vec();
+    }
+}
 // Allow HMACs to be converted into bytes in tests, to allow them to be used to construct realistic
 // input request messages.
 #[cfg(test)]
@@ -300,13 +313,13 @@ impl HmacGenerator {
     pub fn new(key: &Key) -> ServiceResult<Self> {
         Ok(Self {
             context: HmacCtx::new(&key.bytes, Md::sha256())
-                .map_err(|e| ServiceError::OpenSsl("unable to initialize hmac", e))?,
+                .wrap_openssl_err("unable to initialize hmac")?,
         })
     }
 
     /// Update the HMAC with the given chunk of bytes.
     pub fn update(&mut self, buffer: &[u8]) -> ServiceResult<()> {
-        self.context.update(buffer).map_err(|e| ServiceError::OpenSsl("unable to update hmac", e))
+        self.context.update(buffer).wrap_openssl_err("unable to update hmac")
     }
 
     /// Update the HMAC with the given signable object.
@@ -319,7 +332,7 @@ impl HmacGenerator {
         let mut hmac = Hmac { bytes: Default::default() };
         self.context
             .finalize(hmac.bytes.as_mut_slice())
-            .map_err(|e| ServiceError::OpenSsl("unable to finalize hmac", e))?;
+            .wrap_openssl_err("unable to finalize hmac")?;
         Ok(hmac)
     }
 
@@ -352,17 +365,15 @@ pub fn sensor_session_message_hmac(
     sender: MessageSender,
     session_type: SensorSessionType,
     ssi: &SensorStateIndex,
-    session_counter: &SensorSessionCounter,
 ) -> ServiceResult<Hmac> {
     //
     // Compute mac as HMAC_SHA256(key, msg) where
-    // msg = nonce || user_id || sender_name || session_name || session_counter
+    // msg = nonce || user_id || sender_name || session_name
     //
     let mut generator = HmacGenerator::new(key)?;
     generator.update_with(nonce)?;
     generator.update_with(ssi)?;
     generator.update_with(&sender)?;
     generator.update_with(&session_type)?;
-    generator.update_with(session_counter)?;
     Ok(generator.complete()?)
 }
