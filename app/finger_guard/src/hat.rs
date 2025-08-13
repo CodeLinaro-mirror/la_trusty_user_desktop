@@ -17,11 +17,11 @@
 //! Common functions and data structures dealing with HardwareAuthToken
 
 use crate::aidl::ExportToAidl;
-use crate::clock::Instant;
-use crate::crypto::{self, HmacGenerator, HmacSignable};
+use crate::crypto::{self, HmacSignable};
 use crate::error::ServiceResult;
-use crate::storage::{AuthenticatorId, SecureUserId};
-use finger_guard_api::aidl::HardwareAuthToken::HardwareAuthToken;
+use crate::identifiers::{AuthenticatorId, SecureUserId};
+use crate::time::Instant;
+use android_desktop_security_finger_guard::aidl::android::desktop::security::finger_guard::HardwareAuthToken::HardwareAuthToken;
 
 /// Represents an unsigned hardware auth token.
 pub struct UnsignedHat {
@@ -34,7 +34,7 @@ pub struct UnsignedHat {
 }
 
 /// Represents a signed hardware auth token.
-pub type SignedHat = finger_guard_api::aidl::HardwareAuthToken::HardwareAuthToken;
+pub type SignedHat = HardwareAuthToken;
 
 impl UnsignedHat {
     /// Construct a new hardware auth token with the given parameters and timestamp.
@@ -50,18 +50,21 @@ impl UnsignedHat {
 
     /// Attempt to convert the unsigned token into a signed one, using the given key.
     pub fn sign(&self, key: &crypto::Key) -> ServiceResult<HardwareAuthToken> {
-        let mut hat = HardwareAuthToken::default();
-        hat.version = self.version;
-        hat.challenge = self.challenge;
+        let mut hat = HardwareAuthToken {
+            version: self.version,
+            challenge: self.challenge,
+            ..Default::default()
+        };
         self.user_id.export(&mut hat);
         self.authenticator_id.export(&mut hat);
         self.authenticator_type.export(&mut hat);
         self.timestamp.export(&mut hat);
-        HmacGenerator::compute_with(key, &hat)?.export(&mut hat);
+        crypto::compute_hmac!(key, &hat)?.export(&mut hat);
         Ok(hat)
     }
 }
 
+/// The standard default empty hardware token.
 pub const EMPTY_HAT: HardwareAuthToken = HardwareAuthToken {
     version: 0,
     challenge: 0,
@@ -80,6 +83,7 @@ pub const EMPTY_HAT: HardwareAuthToken = HardwareAuthToken {
 pub struct AuthenticatorType(u32);
 
 impl AuthenticatorType {
+    /// A fingerprint authenticator.
     pub const FINGERPRINT: Self = Self(2);
 }
 
@@ -102,12 +106,12 @@ impl ExportToAidl<SignedHat> for AuthenticatorType {
 /// (big-endian). This odd construction is compatible with the hw_auth_token_t
 /// structure.
 impl HmacSignable for HardwareAuthToken {
-    fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()> {
-        generator.update(&self.version.to_ne_bytes())?;
-        generator.update(&self.challenge.to_ne_bytes())?;
-        generator.update(&self.userId.to_ne_bytes())?;
-        generator.update(&self.authenticatorId.to_ne_bytes())?;
-        generator.update(&self.authenticatorType.to_be_bytes())?;
-        generator.update(&self.timestamp.to_be_bytes())
+    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
+        add_bytes(&self.version.to_ne_bytes())?;
+        add_bytes(&self.challenge.to_ne_bytes())?;
+        add_bytes(&self.userId.to_ne_bytes())?;
+        add_bytes(&self.authenticatorId.to_ne_bytes())?;
+        add_bytes(&self.authenticatorType.to_be_bytes())?;
+        add_bytes(&self.timestamp.to_be_bytes())
     }
 }
