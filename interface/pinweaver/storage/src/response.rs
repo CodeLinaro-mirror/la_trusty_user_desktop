@@ -16,11 +16,14 @@
 //! v1 storage response
 
 use super::{LargeSecretInfo, LeafContents, LeafId, Path, TreeHash, TreeHashes, TreeParams, U32};
-use crate::util::{serde_enums, serde_fields, serde_zerocopy, SerdeOption};
+use crate::{
+    request::StartOpRequest,
+    util::{serde_enums, serde_fields, serde_zerocopy, SerdeOption},
+};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 /// The response when getting the status of PinWeaver.
-#[derive(Clone, Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
+#[derive(Clone, Debug)]
 #[repr(C)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 pub struct GetStatusResponse {
@@ -29,6 +32,9 @@ pub struct GetStatusResponse {
 
     /// The current root hash for the tree.
     pub root_hash: TreeHash,
+
+    /// The current pending operation.
+    pub pending_op: SerdeOption<StartOpRequest>,
 }
 
 /// The response when resetting the PinWeaver tree on disk.
@@ -115,6 +121,9 @@ serde_enums! {
 
         /// A pending operation needs to be completed for consistency.
         OperationPending = 6,
+
+        /// The specified leaf does not exist.
+        DoesNotExist = 7,
     }
 
     /// The suboperation-specific data for a start-operation response.
@@ -128,6 +137,9 @@ serde_enums! {
 
         /// The response when starting to authenticate the low-entropy secret in a leaf.
         TryAuth(StartTryAuthResponseData) = 2,
+
+        /// The response when starting a replay operation.
+        LogReplay(StartLogReplayResponseData) = 3,
     }
 
     /// The suboperation-specific data for a commit-operation response.
@@ -185,15 +197,24 @@ pub struct StartRemoveResponseData {
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
 #[derive(Clone, Debug)]
 pub struct StartTryAuthResponseData {
-    /// The size of the high-entropy secret stored by the client in bytes.
-    pub secret_size: u32,
-
     /// The encrypted leaf contents stored on disk.
     pub leaf_contents: LeafContents,
 
     /// Info necessary to access a larger key than can fit in `leaf_contents`.
     /// A large key is only used when `secret_size > 32`.
     pub large_key_info: SerdeOption<LargeSecretInfo>,
+}
+
+/// The response when starting to authenticate the low-entropy secret in a leaf.
+#[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
+#[derive(Clone, Debug)]
+pub struct StartLogReplayResponseData {
+    /// The LeafId associated with the operation.
+    /// A new one in LeafSet::ALL might be allocated.
+    pub id: LeafId,
+
+    /// The encrypted leaf contents stored on disk.
+    pub leaf_contents: LeafContents,
 }
 
 /// Header for [`ContinueRemoveBulkResponse`].
@@ -232,17 +253,14 @@ pub struct RemoveHashes {
 }
 
 serde_fields! {
+    GetStatusResponse { tree_params, root_hash, pending_op },
     StartOpResponse { path, tree_hashes, op_data },
     CommitOpResponse { path, root_hash, op_data },
     StartInsertResponseData { replacing_path },
-    StartTryAuthResponseData { secret_size, leaf_contents, large_key_info },
+    StartTryAuthResponseData { leaf_contents, large_key_info },
+    StartLogReplayResponseData { id, leaf_contents },
     ContinueRemoveBulkResponse { header, hashes },
     RemoveHashes { leaf_hmac, tree_hashes },
 }
 
-serde_zerocopy!(
-    ContinueRemoveBulkResponseHeader,
-    GetStatusResponse,
-    ResetTreeResponse,
-    StartRemoveResponseData,
-);
+serde_zerocopy!(ContinueRemoveBulkResponseHeader, ResetTreeResponse, StartRemoveResponseData,);
