@@ -38,7 +38,7 @@ use once_cell::sync::OnceCell;
 use std::collections::BTreeMap;
 use std::default::Default;
 use std::mem;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
 
@@ -92,7 +92,7 @@ impl AuthTokenChallenge {
 }
 
 #[derive(Default)]
-/// Represents the global state of the ongoing sensor session.
+// Represents the global state of the ongoing sensor session.
 enum SensorSession {
     #[default]
     Idle,
@@ -103,46 +103,40 @@ enum SensorSession {
     },
 }
 
-/// Implements the `IFingerGuard` AIDL interface for other Trusty apps to call.
-pub struct FingerGuardService<T> {
+// Stores all of the state backing the service. This state is stored separately from the service
+// implementation itself so that it can be shared between multiple interfaces.
+struct ServiceState<T> {
     init_params: Mutex<Option<InitParams>>,
-    sk: Mutex<Option<crypto::Key>>,
     sensor_session: Mutex<SensorSession>,
     auth_token_key: OnceCell<crypto::Key>,
     enrollment_challenges: Mutex<BTreeMap<AuthTokenChallenge, Instant>>,
-    used_reset_challenges: Mutex<BTreeMap<AuthTokenChallenge, Instant>>,
+    banned_reset_challenges: Mutex<BTreeMap<AuthTokenChallenge, Instant>>,
     auth_rate_limiters: Mutex<BTreeMap<SensorStateIndex, AuthRateLimiter>>,
     trusty: T,
 }
 
-/// The initial message signed by the private key during the handshake.
-struct HandshakeMessage;
-impl HmacSignable for HandshakeMessage {
-    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
-        add_bytes(b"tofu")
-    }
+// Helper macro that will lock the specified set of fields on service state.
+//
+// If any of the lock acquisitions fail this will return an Err(ServiceError::LockAcquire). The
+// intent is for this macro to be used within an interface implementation function that returns
+// ServiceResult to produce the snippet of code used to lock any state functions.
+macro_rules! lock_state {
+    ($state:expr, $($field:ident),+) => {
+        {
+            let state = &($state);
+            $(
+            let $field = state
+                .$field
+                .try_lock()
+                .map_err(|_| ServiceError::LockAcquire(stringify!($field)))?;
+            )+
+            // Note that this evaluates to single value for 1 field, a tuple for 2+ fields.
+            ($($field),+)
+        }
+    };
 }
 
-impl<T: TrustyEnvironment> FingerGuardService<T> {
-    /// Construct a new instance of the finger guard service using the given Trusty environment.
-    pub fn new(trusty: T) -> Self {
-        Self {
-            init_params: Mutex::new(
-                trusty
-                    .load_init_params()
-                    .inspect_err(|e| error!("failed to load init_params: {e:?}"))
-                    .ok(),
-            ),
-            sk: Mutex::new(None),
-            sensor_session: Default::default(),
-            auth_token_key: OnceCell::new(),
-            enrollment_challenges: Default::default(),
-            used_reset_challenges: Default::default(),
-            auth_rate_limiters: Default::default(),
-            trusty,
-        }
-    }
-
+impl<T: TrustyEnvironment> ServiceState<T> {
     fn get_auth_token_key(&self) -> ServiceResult<&crypto::Key> {
         self.auth_token_key.get_or_try_init(|| self.trusty.get_auth_token_key())
     }
@@ -154,133 +148,54 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             lockout::DEFAULT_DELAY_POLICY.to_vec(),
         )
     }
+}
 
-    fn init_handshake(&self, client_public_key_bytes: &[u8]) -> ServiceResult<HandshakeResponse> {
-        let mut init_params = self
-            .init_params
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "init_params", mode: "write" })?;
-        if init_params.is_some() {
-            return Err(ServiceError::StateAlreadyExists("init_params"));
-        }
-        let server_private_key = crypto::ec_keygen().wrap_openssl_err("failed to ec keygen")?;
-        let server_public_key_bytes = crypto::ec_public_key_serialization(&server_private_key)
-            .wrap_openssl_err("failed to serialize server public key")?;
-        let pk = crypto::perform_ecdh(server_private_key, client_public_key_bytes)?;
-        // generate random tpm_seed.
-        let tpm_seed = crypto::Secret::generate();
-        let mac = crypto::compute_hmac!(&pk, &HandshakeMessage)?;
-        // save pk and tpm_seed to storage.
-        let new_init_params = InitParams { pk, tpm_seed };
-        self.trusty.save_init_params(&new_init_params)?;
-        *init_params = Some(new_init_params);
-        Ok(aidl::make_handshake_response(server_public_key_bytes, &mac))
-    }
+// Represents a client session.
+//
+// Note that this is distinct from a sensor session, which has a shorter lifetime. Client sessions
+// are expected to be started by a client when it first connects to the service and are not normally
+// terminated unless the client shuts down.
+struct ClientSession<T> {
+    state: Arc<ServiceState<T>>,
+    sk: crypto::Key,
+}
 
-    fn new_session(&self, client_nonce: &[u8]) -> ServiceResult<SessionResponse> {
-        let client_nonce = crypto::Nonce::import(client_nonce)
-            .map_err(|_| ServiceError::InvalidArg("client_nonce"))?;
-        let init_params = self
-            .init_params
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "init_params", mode: "read" })?;
-        let Some(ref init_params) = *init_params else {
-            return Err(ServiceError::StateUnavailable("init_params"));
-        };
-        let mut sk = self
-            .sk
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "write" })?;
-        if sk.is_some() {
-            return Err(ServiceError::StateAlreadyExists("sk"));
-        }
-        let nonce = crypto::Nonce::generate();
-        let new_sk = crypto::compute_hmac!(&init_params.pk, &client_nonce, &nonce)?;
-        let iv = crypto::Iv::generate();
-        let (wrapped_tpm_seed, tag) = crypto::encrypt_aes256_gcm(
-            &new_sk,
-            &iv,
-            b"tpm_seed", // aad = "tpm_seed"
-            &init_params.tpm_seed,
-        )
-        .wrap_openssl_err("failed to encrypt tpm_seed")?;
-        *sk = Some(new_sk.into());
-        Ok(aidl::make_session_response(&nonce, wrapped_tpm_seed, &iv, &tag))
-    }
-
-    fn generate_challenge(&self, sensor_user_pair: &SensorUserPair) -> ServiceResult<i64> {
-        let mut enrollment_challenges = self.enrollment_challenges.try_lock().map_err(|_| {
-            ServiceError::LockAcquire { name: "enrollment_challenges", mode: "write" }
-        })?;
-        let ssi = SensorStateIndex::from(sensor_user_pair);
-        let challenge = rng::generate_random_int!(i64);
-        let valid_until = self.trusty.clock().now()? + Duration::from_secs(60);
-        let ec = AuthTokenChallenge { ssi, challenge };
-        enrollment_challenges.insert(ec, valid_until);
-        Ok(challenge)
-    }
-
-    fn revoke_challenge(
-        &self,
-        sensor_user_pair: &SensorUserPair,
-        challenge: i64,
-    ) -> ServiceResult<i64> {
-        let mut enrollment_challenges = self.enrollment_challenges.try_lock().map_err(|_| {
-            ServiceError::LockAcquire { name: "enrollment_challenges", mode: "write" }
-        })?;
-        let ssi = SensorStateIndex::from(sensor_user_pair);
-        let ec = AuthTokenChallenge { ssi, challenge };
-        let now = self.trusty.clock().now()?;
-        enrollment_challenges.remove(&ec).map_or(Ok(AuthTokenChallenge::EMPTY), |valid_until| {
-            if now < valid_until {
-                Ok(ec.challenge())
-            } else {
-                Ok(AuthTokenChallenge::EMPTY)
-            }
-        })
-    }
-
+impl<T: TrustyEnvironment> ClientSession<T> {
     fn prepare_enroll_session(
         &self,
         sensor_user_pair: &SensorUserPair,
         hat: &HardwareAuthToken,
         nonce: &[u8],
     ) -> ServiceResult<PrepareEnrollSessionResponse> {
-        let sk = self
-            .sk
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
-        let Some(ref sk) = *sk else {
-            return Err(ServiceError::StateUnavailable("sk"));
-        };
-        let mut sensor_session = self
-            .sensor_session
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        let (mut sensor_session, mut enrollment_challenges) =
+            lock_state!(self.state, sensor_session, enrollment_challenges);
         if !matches!(*sensor_session, SensorSession::Idle) {
             return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
         }
-
-        // revoke_challenge returns the given challenge when it is valid.
-        let challenge = self.revoke_challenge(sensor_user_pair, hat.challenge)?;
-        if challenge == AuthTokenChallenge::EMPTY || challenge != hat.challenge {
+        // Check the HAT's challenge is still valid.
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        let ec = AuthTokenChallenge { ssi: sensor_state_index, challenge: hat.challenge };
+        let now = self.state.trusty.clock().now()?;
+        enrollment_challenges.retain(|_, valid_until| now <= *valid_until);
+        if !enrollment_challenges.contains_key(&ec) {
             return Err(ServiceError::StateUnavailable("enrollment challenge"));
         }
         // Validate |hat|.
-        let auth_token_key = self.get_auth_token_key()?;
+        let auth_token_key = self.state.get_auth_token_key()?;
         let mac = crypto::compute_hmac!(&auth_token_key, hat)?;
         if mac != hat.mac.as_slice() {
+            // revoke the challenge of invalid |hat| so there is no retry for mac enumeration.
+            let _ = enrollment_challenges.remove(&ec);
             return Err(ServiceError::BadMac("hardware auth token"));
         }
         // Save the secure user id from the HAT.
-        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
         let sid_file = sensor_state_index.secure_user_id_file_name();
         let secure_user_id = SecureUserId::from(hat.userId);
-        self.trusty.save_user_id(&secure_user_id, &sid_file)?;
+        self.state.trusty.save_user_id(&secure_user_id, &sid_file)?;
         // Start a new enroll session.
         let nonce = crypto::Nonce::import(nonce)?;
         let hmac = crypto::sensor_session_message_hmac(
-            sk,
+            &self.sk,
             &nonce,
             crypto::MessageSender::FingerGuard,
             crypto::SensorSessionType::Enroll,
@@ -297,17 +212,8 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         result: &EnrollmentResult,
         nonce: &[u8],
     ) -> ServiceResult<FinishEnrollSessionResponse> {
-        let sk = self
-            .sk
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
-        let Some(ref sk) = *sk else {
-            return Err(ServiceError::StateUnavailable("sk"));
-        };
-        let mut sensor_session = self
-            .sensor_session
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        let (mut sensor_session, mut auth_rate_limiters) =
+            lock_state!(self.state, sensor_session, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Enroll) {
             return Err(ServiceError::StateUnavailable("ongoing enroll session"));
         };
@@ -319,7 +225,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         if result.enrolled {
             let nonce = crypto::Nonce::import(nonce)?;
             let hmac = crypto::sensor_session_message_hmac(
-                sk,
+                &self.sk,
                 &nonce,
                 crypto::MessageSender::FingerGuard,
                 crypto::SensorSessionType::EnrollFinish,
@@ -328,12 +234,9 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             // Generate and save a new AuthenticatorId.
             let authenticator_id = AuthenticatorId::generate_random();
             let file_name = sensor_state_index.authenticator_id_file_name();
-            self.trusty.save_authenticator_id(&authenticator_id, &file_name)?;
+            self.state.trusty.save_authenticator_id(&authenticator_id, &file_name)?;
             // Create a new auth limiter and keep it in the memory.
-            let mut auth_rate_limiters = self.auth_rate_limiters.try_lock().map_err(|_| {
-                ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" }
-            })?;
-            let arl = self.create_default_arl()?;
+            let arl = self.state.create_default_arl()?;
             auth_rate_limiters.insert(sensor_state_index, arl);
             let response = aidl::make_finish_enroll_session_response(&hmac);
             Ok(response)
@@ -348,26 +251,13 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         challenge: i64,
         nonce: &[u8],
     ) -> ServiceResult<PrepareAuthSessionResponse> {
-        let sk = self
-            .sk
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
-        let Some(ref sk) = *sk else {
-            return Err(ServiceError::StateUnavailable("sk"));
-        };
-        let mut sensor_session = self
-            .sensor_session
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        let (mut sensor_session, mut auth_rate_limiters) =
+            lock_state!(self.state, sensor_session, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Idle) {
             return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
         }
         // Record the attempt with the auth rate limiter then start a new auth session.
         let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
-        let mut auth_rate_limiters = self
-            .auth_rate_limiters
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" })?;
         let arl = auth_rate_limiters
             .get_mut(&sensor_state_index)
             .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
@@ -376,7 +266,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         let _ = arl.increment_attempt_counter().wrap_lockout_status_err()?;
         let nonce = crypto::Nonce::import(nonce)?;
         let hmac = crypto::sensor_session_message_hmac(
-            sk,
+            &self.sk,
             &nonce,
             crypto::MessageSender::FingerGuard,
             crypto::SensorSessionType::Auth,
@@ -393,17 +283,8 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         sensor_user_pair: &SensorUserPair,
         result: &AuthenticationResult,
     ) -> ServiceResult<HardwareAuthToken> {
-        let sk = self
-            .sk
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
-        let Some(ref sk) = *sk else {
-            return Err(ServiceError::StateUnavailable("sk"));
-        };
-        let mut sensor_session = self
-            .sensor_session
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        let (mut sensor_session, mut auth_rate_limiters) =
+            lock_state!(self.state, sensor_session, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Auth { .. }) {
             return Err(ServiceError::StateUnavailable("no ongoing auth session"));
         }
@@ -416,7 +297,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         // If the authentication succeeds, validate the mac is indeed from the sensor.
         if result.authenticated {
             let hmac = crypto::sensor_session_message_hmac(
-                sk,
+                &self.sk,
                 nonce,
                 crypto::MessageSender::Fpmcu,
                 crypto::SensorSessionType::Auth,
@@ -429,32 +310,189 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
                 return Err(ServiceError::BadMac("authentication result"));
             }
             // Get the auth rate limiter and clear the counter.
-            let mut auth_rate_limiters = self.auth_rate_limiters.try_lock().map_err(|_| {
-                ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" }
-            })?;
             let arl = auth_rate_limiters
                 .get_mut(&sensor_state_index)
                 .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
             arl.reset_attempt_counter();
 
             // Produce a valid HAT signed by the auth token key.
-            let auth_token_key = self.get_auth_token_key()?;
+            let auth_token_key = self.state.get_auth_token_key()?;
             let aid_file_name = sensor_state_index.authenticator_id_file_name();
             let sid_file_name = sensor_state_index.secure_user_id_file_name();
-            let authenticator_id = self.trusty.load_authenticator_id(&aid_file_name)?;
-            let secure_user_id = self.trusty.load_user_id(&sid_file_name)?;
+            let authenticator_id = self.state.trusty.load_authenticator_id(&aid_file_name)?;
+            let secure_user_id = self.state.trusty.load_user_id(&sid_file_name)?;
             let hat = UnsignedHat::new(
                 challenge,
                 secure_user_id,
                 authenticator_id,
                 AuthenticatorType::FINGERPRINT,
-                self.trusty.clock().now()?,
+                self.state.trusty.clock().now()?,
             );
             let hat = hat.sign(auth_token_key)?;
             Ok(hat)
         } else {
             Ok(EMPTY_HAT)
         }
+    }
+}
+
+/// Implements the `IFingerGuard` AIDL interface for other Trusty apps to call.
+pub struct FingerGuardService<T> {
+    state: Arc<ServiceState<T>>,
+    client_session: Mutex<Option<ClientSession<T>>>,
+}
+
+/// The initial message signed by the private key during the handshake.
+struct HandshakeMessage;
+impl HmacSignable for HandshakeMessage {
+    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
+        add_bytes(b"tofu")
+    }
+}
+
+impl<T: TrustyEnvironment> FingerGuardService<T> {
+    /// Construct a new instance of the finger guard service using the given Trusty environment.
+    pub fn new(trusty: T) -> Self {
+        Self {
+            state: Arc::new(ServiceState {
+                init_params: Mutex::new(
+                    trusty
+                        .load_init_params()
+                        .inspect_err(|e| error!("failed to load init_params: {e:?}"))
+                        .ok(),
+                ),
+                sensor_session: Default::default(),
+                auth_token_key: Default::default(),
+                enrollment_challenges: Default::default(),
+                banned_reset_challenges: Default::default(),
+                auth_rate_limiters: Default::default(),
+                trusty,
+            }),
+            client_session: Default::default(),
+        }
+    }
+
+    fn init_handshake(&self, client_public_key_bytes: &[u8]) -> ServiceResult<HandshakeResponse> {
+        let mut init_params = lock_state!(self.state, init_params);
+        if init_params.is_some() {
+            return Err(ServiceError::StateAlreadyExists("init_params"));
+        }
+        let server_private_key = crypto::ec_keygen().wrap_openssl_err("failed to ec keygen")?;
+        let server_public_key_bytes = crypto::ec_public_key_serialization(&server_private_key)
+            .wrap_openssl_err("failed to serialize server public key")?;
+        let pk = crypto::perform_ecdh(server_private_key, client_public_key_bytes)?;
+        // generate random tpm_seed.
+        let tpm_seed = crypto::Secret::generate();
+        let mac = crypto::compute_hmac!(&pk, &HandshakeMessage)?;
+        // save pk and tpm_seed to storage.
+        let new_init_params = InitParams { pk, tpm_seed };
+        self.state.trusty.save_init_params(&new_init_params)?;
+        *init_params = Some(new_init_params);
+        Ok(aidl::make_handshake_response(server_public_key_bytes, &mac))
+    }
+
+    fn new_session(&self, client_nonce: &[u8]) -> ServiceResult<SessionResponse> {
+        let client_nonce = crypto::Nonce::import(client_nonce)
+            .map_err(|_| ServiceError::InvalidArg("client_nonce"))?;
+        let init_params = lock_state!(self.state, init_params);
+        let Some(ref init_params) = *init_params else {
+            return Err(ServiceError::StateUnavailable("init_params"));
+        };
+        let mut client_session = lock_state!(self, client_session);
+        if client_session.is_some() {
+            return Err(ServiceError::StateAlreadyExists("client_session"));
+        }
+        let nonce = crypto::Nonce::generate();
+        let new_sk = crypto::compute_hmac!(&init_params.pk, &client_nonce, &nonce)?;
+        let iv = crypto::Iv::generate();
+        let (wrapped_tpm_seed, tag) = crypto::encrypt_aes256_gcm(
+            &new_sk,
+            &iv,
+            b"tpm_seed", // aad = "tpm_seed"
+            &init_params.tpm_seed,
+        )
+        .wrap_openssl_err("failed to encrypt tpm_seed")?;
+        *client_session = Some(ClientSession { state: Arc::clone(&self.state), sk: new_sk.into() });
+        Ok(aidl::make_session_response(&nonce, wrapped_tpm_seed, &iv, &tag))
+    }
+
+    fn generate_challenge(&self, sensor_user_pair: &SensorUserPair) -> ServiceResult<i64> {
+        let mut enrollment_challenges = lock_state!(self.state, enrollment_challenges);
+        let ssi = SensorStateIndex::from(sensor_user_pair);
+        let challenge = rng::generate_random_int!(i64);
+        let valid_until = self.state.trusty.clock().now()? + Duration::from_secs(60);
+        let ec = AuthTokenChallenge { ssi, challenge };
+        enrollment_challenges.insert(ec, valid_until);
+        Ok(challenge)
+    }
+
+    fn revoke_challenge(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        challenge: i64,
+    ) -> ServiceResult<i64> {
+        let mut enrollment_challenges = lock_state!(self.state, enrollment_challenges);
+        let ssi = SensorStateIndex::from(sensor_user_pair);
+        let ec = AuthTokenChallenge { ssi, challenge };
+        let now = self.state.trusty.clock().now()?;
+        enrollment_challenges.remove(&ec).map_or(Ok(AuthTokenChallenge::EMPTY), |valid_until| {
+            if now < valid_until {
+                Ok(ec.challenge())
+            } else {
+                Ok(AuthTokenChallenge::EMPTY)
+            }
+        })
+    }
+
+    fn prepare_enroll_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        hat: &HardwareAuthToken,
+        nonce: &[u8],
+    ) -> ServiceResult<PrepareEnrollSessionResponse> {
+        let client_session = lock_state!(self, client_session);
+        let Some(ref client_session) = *client_session else {
+            return Err(ServiceError::StateUnavailable("client_session"));
+        };
+        client_session.prepare_enroll_session(sensor_user_pair, hat, nonce)
+    }
+
+    fn finish_enroll_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        result: &EnrollmentResult,
+        nonce: &[u8],
+    ) -> ServiceResult<FinishEnrollSessionResponse> {
+        let client_session = lock_state!(self, client_session);
+        let Some(ref client_session) = *client_session else {
+            return Err(ServiceError::StateUnavailable("client_session"));
+        };
+        client_session.finish_enroll_session(sensor_user_pair, result, nonce)
+    }
+
+    fn prepare_auth_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        challenge: i64,
+        nonce: &[u8],
+    ) -> ServiceResult<PrepareAuthSessionResponse> {
+        let client_session = lock_state!(self, client_session);
+        let Some(ref client_session) = *client_session else {
+            return Err(ServiceError::StateUnavailable("client_session"));
+        };
+        client_session.prepare_auth_session(sensor_user_pair, challenge, nonce)
+    }
+
+    fn finish_auth_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        result: &AuthenticationResult,
+    ) -> ServiceResult<HardwareAuthToken> {
+        let client_session = lock_state!(self, client_session);
+        let Some(ref client_session) = *client_session else {
+            return Err(ServiceError::StateUnavailable("client_session"));
+        };
+        client_session.finish_auth_session(sensor_user_pair, result)
     }
 
     fn read_authenticator_id(
@@ -466,6 +504,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         // Treat read failure as there is no authenticator id and use the default
         // value of 0.
         let authenticator_id = self
+            .state
             .trusty
             .load_authenticator_id(&file_name)
             .inspect_err(|e| error!("failed to read authenticator id: {e:?}"))
@@ -480,7 +519,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         let authenticator_id = AuthenticatorId::generate_random();
         let index = SensorStateIndex::from(sensor_user_pair);
         let file_name = index.authenticator_id_file_name();
-        self.trusty.save_authenticator_id(&authenticator_id, &file_name)?;
+        self.state.trusty.save_authenticator_id(&authenticator_id, &file_name)?;
         Ok(authenticator_id)
     }
 
@@ -489,11 +528,9 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         sensor_user_pair: &SensorUserPair,
     ) -> ServiceResult<LockoutStatus> {
         let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
-        // Get the auth rate limiter and clear the counter.
-        let auth_rate_limiters = self
-            .auth_rate_limiters
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "read" })?;
+        let auth_rate_limiters = lock_state!(self.state, auth_rate_limiters);
+
+        // Clear the auth rate limiter counter.
         let Some(arl) = auth_rate_limiters.get(&sensor_state_index) else {
             // When the rate limiter is not found, either there is no previous enrollment,
             // or the TA is freshly rebooted and requiring a knowledge factor authentiction.
@@ -519,28 +556,29 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
     ) -> ServiceResult<()> {
         // Check |hat| is recently minted, at most one minutes old.
         static SHELF_LIFE: Duration = Duration::from_secs(60);
-        let now = self.trusty.clock().now()?;
+        let (mut banned_reset_challenges, mut auth_rate_limiters) =
+            lock_state!(self.state, banned_reset_challenges, auth_rate_limiters);
+
+        let now = self.state.trusty.clock().now()?;
         let hat_minted_at = Instant::from(hat);
         if now > hat_minted_at + SHELF_LIFE {
             return Err(ServiceError::InvalidArg("Stale hardware auth token"));
         }
-        // Check |hat| contains a unique challenge. Reject any retried HAT
-        // before HMAC computation.
+        // Check |hat| contains a unique challenge, while allowing valid |hat|s to be reused.
+        // Reject any retried invalid HAT before HMAC computation.
         let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
         let reset_challenge =
             AuthTokenChallenge { ssi: sensor_state_index, challenge: hat.challenge };
-        let mut used_reset_challenges = self.used_reset_challenges.try_lock().map_err(|_| {
-            ServiceError::LockAcquire { name: "used_reset_challenges", mode: "write" }
-        })?;
-        used_reset_challenges.retain(|_, minted_at| now <= *minted_at + SHELF_LIFE);
-        if used_reset_challenges.contains_key(&reset_challenge) {
+        banned_reset_challenges.retain(|_, minted_at| now <= *minted_at + SHELF_LIFE);
+        if banned_reset_challenges.contains_key(&reset_challenge) {
             return Err(ServiceError::InvalidArg("Reused hardware auth token challenge"));
         }
-        used_reset_challenges.insert(reset_challenge, hat_minted_at);
         // Validate |hat|.
-        let auth_token_key = self.get_auth_token_key()?;
+        let auth_token_key = self.state.get_auth_token_key()?;
         let mac = crypto::compute_hmac!(&auth_token_key, hat)?;
         if mac != hat.mac.as_slice() {
+            // Only record challenges from invalid hats.
+            banned_reset_challenges.insert(reset_challenge, hat_minted_at);
             return Err(ServiceError::BadMac("hardware auth token"));
         }
         // Decide the reset behavior based on the |hat|'s authenticator type:
@@ -551,14 +589,10 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         //     2. Fingerprint (or another biometrics authenticator type value in the future).
         //        Only reset the attempt counter. --> an existing rate limiter is required, and
         //        only reset its attempt counter.
-        let mut auth_rate_limiters = self
-            .auth_rate_limiters
-            .try_lock()
-            .map_err(|_| ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" })?;
         let auth_type = AuthenticatorType::from(hat);
         match auth_type {
             AuthenticatorType::PASSWORD => {
-                auth_rate_limiters.insert(sensor_state_index, self.create_default_arl()?);
+                auth_rate_limiters.insert(sensor_state_index, self.state.create_default_arl()?);
             }
             AuthenticatorType::FINGERPRINT => {
                 let arl = auth_rate_limiters
@@ -685,7 +719,7 @@ impl<T: TrustyEnvironment> IFingerGuard for FingerGuardService<T> {
         hat: &HardwareAuthToken,
     ) -> binder::Result<()> {
         service_result_to_binder_result(
-            "resetLockoutStatus",
+            "resetLockout",
             Self::reset_lockout(self, sensor_user_pair, hat),
         )
     }
@@ -765,7 +799,7 @@ mod test {
     fn test_no_auth_token_key() {
         let trusty = SimulatedTrusty::new();
         let service = FingerGuardService::new(trusty);
-        assert!(service.get_auth_token_key().is_err());
+        assert!(service.state.get_auth_token_key().is_err());
     }
 
     #[test]
@@ -774,7 +808,7 @@ mod test {
         let trusty = SimulatedTrusty::new();
         trusty.set_auth_token_key(&crypto::Key::read_from_bytes(&key_bytes).unwrap());
         let service = FingerGuardService::new(trusty);
-        let out_key = service.get_auth_token_key().unwrap();
+        let out_key = service.state.get_auth_token_key().unwrap();
         assert_eq!(out_key.as_bytes(), key_bytes);
     }
 
@@ -836,6 +870,65 @@ mod test {
         )
         .unwrap();
         assert!(hmac == session_resp.mac.as_slice());
+    }
+
+    #[test]
+    fn test_prepare_enrollment_rejects_bad_challange() {
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            0, // Bad challange value
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        assert!(service.prepare_enroll_session(&sup, &hat, &nonce).is_err());
+    }
+
+    #[test]
+    fn test_prepare_enrollment_invalidate_challenge_in_invalid_hat() {
+        let (_, service, _, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let challenge = service.generate_challenge(&sup).unwrap();
+        assert_ne!(challenge, 0_i64);
+        let hat = UnsignedHat::new(
+            challenge,
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let fake_key = crypto::Key::read_from_bytes(&[0; 32]).unwrap();
+        let fake_hat = hat.sign(&fake_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        assert!(service.prepare_enroll_session(&sup, &fake_hat, &nonce).is_err());
+        // Verify the challange is invalidated.
+        assert_eq!(service.revoke_challenge(&sup, challenge).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_prepare_enrollment_allow_hat_reuse() {
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        // Repeatedly prepare and cancel enrollments with the valid |hat|.
+        for _ in 0..2 {
+            let nonce = rng::generate_random_vec::<32>();
+            let _ = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+            let enrollment_result = EnrollmentResult { enrolled: false };
+            let nonce = rng::generate_random_vec::<32>();
+            let _ = service.finish_enroll_session(&sup, &enrollment_result, &nonce).unwrap();
+        }
     }
 
     #[test]
@@ -1286,7 +1379,7 @@ mod test {
     }
 
     #[test]
-    fn test_reset_timeout_rejects_reused_hat() {
+    fn test_reset_timeout_allows_valid_hat_reuse() {
         // Setup: reset the lockout status with a password HAT so a rate limiter is initialized.
         let (_, service, auth_token_key, _) = service_setup();
         let sup = SensorUserPair { sensorId: 1, userId: 1 };
@@ -1301,7 +1394,26 @@ mod test {
         assert!(service.reset_lockout(&sup, &hat).is_ok());
         assert!(matches!(service.get_lockout_status(&sup).unwrap(), LockoutStatus::Available(_)));
 
-        // Test: expect failure to reset again with the same HAT.
+        // Test: expect ok to reset again with the same HAT.
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+    }
+
+    #[test]
+    fn test_reset_timeout_rejects_invalid_hat_challenge_reuse() {
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let fake_key = crypto::Key::read_from_bytes(&[0; 32]).unwrap();
+        let fake_hat = hat.sign(&fake_key).unwrap();
+        assert!(service.reset_lockout(&sup, &fake_hat).is_err());
+
+        let hat = hat.sign(&auth_token_key).unwrap();
         assert!(service.reset_lockout(&sup, &hat).is_err());
     }
 }
