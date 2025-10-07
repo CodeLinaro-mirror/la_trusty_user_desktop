@@ -22,18 +22,19 @@
 /// basically just a status code that lacks the ability to attach any kind of
 /// informative message or underlying source error.
 #[derive(thiserror::Error, Debug)]
+#[allow(missing_docs)]
 pub enum ServiceError {
     // Wrapping errors or pseudo-errors that are returned by other libraries.
     #[error("{0}: openssl error: {1:?}")]
-    OpenSsl(&'static str, #[source] openssl::error::ErrorStack),
+    OpenSsl(&'static str, #[source] Box<dyn std::error::Error>),
     #[error("{0}: trusty storage error: {1:?}")]
-    TrustyStorage(&'static str, storage::Error),
+    TrustyStorage(&'static str, Box<dyn std::fmt::Debug>),
     #[error("{0}: trusty storage file error at {1}: {2:?}")]
-    TrustyFile(&'static str, String, storage::Error),
+    TrustyFile(&'static str, String, Box<dyn std::fmt::Debug>),
     #[error("{0}: zerocopy conversion error")]
     ZcConvert(&'static str),
     #[error("{0}: {1:?}")]
-    TipcError(&'static str, tipc::TipcError),
+    TipcError(&'static str, Box<dyn std::fmt::Debug>),
     #[error("Trusty system api {0} returns an error code: {1}")]
     TrustySysRcError(&'static str, i64),
 
@@ -62,3 +63,14 @@ pub enum ServiceError {
 ///
 /// This is the standard Result type to use for internal service functions.
 pub type ServiceResult<T> = Result<T, ServiceError>;
+
+#[cfg(test)]
+mod test {
+    use super::ServiceError;
+
+    #[test]
+    fn test_simple_error() {
+        let err = ServiceError::BadMac("abc");
+        assert_eq!(err.to_string(), "incorrect mac for abc");
+    }
+}

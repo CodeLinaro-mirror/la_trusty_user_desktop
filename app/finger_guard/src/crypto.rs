@@ -16,9 +16,17 @@
 
 //! Cryptographic operations used by the finger guard service.
 
+use crate::aidl::ExportToAidl;
 use crate::error::{ServiceError, ServiceResult};
+use crate::hat::SignedHat;
+use crate::identifiers::SensorStateIndex;
 use crate::rng;
-use crate::storage::{SensorSessionCounter, SensorStateIndex};
+use android_desktop_security_finger_guard::aidl::android::desktop::security::finger_guard::{
+    AuthenticationResult::AuthenticationResult,
+    FinishEnrollSessionResponse::FinishEnrollSessionResponse, HandshakeResponse::HandshakeResponse,
+    PrepareAuthSessionResponse::PrepareAuthSessionResponse,
+    PrepareEnrollSessionResponse::PrepareEnrollSessionResponse, SessionResponse::SessionResponse,
+};
 use openssl::bn::BigNumContext;
 use openssl::derive::Deriver;
 use openssl::ec::{EcGroup, EcKey, EcPoint, PointConversionForm};
@@ -28,6 +36,18 @@ use openssl::nid::Nid;
 use openssl::pkey::{PKey, Private, Public};
 use openssl::symm::Cipher;
 use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+/// Extend Result with a function that can map openssl errors to service errors.
+pub trait MapOpenSslErrExt<T> {
+    /// Transform Self (a result with an openssl error type) into a ServiceResult with the given
+    /// error message.
+    fn wrap_openssl_err(self, msg: &'static str) -> ServiceResult<T>;
+}
+impl<T> MapOpenSslErrExt<T> for Result<T, openssl::error::ErrorStack> {
+    fn wrap_openssl_err(self, msg: &'static str) -> ServiceResult<T> {
+        self.map_err(|e| ServiceError::OpenSsl(msg, Box::new(e)))
+    }
+}
 
 /// Create a type to represent a fixed-size chunk of binary data.
 ///
@@ -39,15 +59,13 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 ///   - A const SIZE member, the size of the blob in bytes
 ///   - Support for (safe constant-time) equality comparisons with the same type
 ///
-/// In order to be useful for export to external APIs and for serialization to storage the
-/// generated type will also support the following:
-///   - Conversion to Vec<u8> and [u8; SIZE] for export to external APIs
-///   - Conversion Into and From bytes using zerocopy
-/// However, these types should not be used by internal code to extract the raw bytes for direct
-/// use. Any operations that need to use the bytes should instead be defined on the generated type
-/// directly.
+/// In order to be useful for serialization to storage the generated type will also support the
+/// From and Into bytes traits from zerocopy. However, these traits should not be used directly
+/// by internal code to extract the raw bytes. Any operations that need to use the bytes should
+/// instead be defined on the generated type directly.
 macro_rules! blob_newtype {
     ($name:ident, $size:literal) => {
+        /// A binary blob of representing a cryptographic object.
         #[derive(FromBytes, IntoBytes, Immutable)]
         pub struct $name {
             bytes: [u8; $size],
@@ -57,27 +75,8 @@ macro_rules! blob_newtype {
                 openssl::memcmp::eq(&self.bytes, other)
             }
         }
-        impl From<$name> for Vec<u8> {
-            fn from(value: $name) -> Self {
-                value.bytes.to_vec()
-            }
-        }
-        impl From<$name> for [u8; $name::SIZE] {
-            fn from(value: $name) -> Self {
-                value.bytes
-            }
-        }
-        impl From<&$name> for Vec<u8> {
-            fn from(value: &$name) -> Self {
-                value.bytes.to_vec()
-            }
-        }
-        impl From<&$name> for [u8; $name::SIZE] {
-            fn from(value: &$name) -> Self {
-                value.bytes
-            }
-        }
         impl $name {
+            #[allow(dead_code)] // This is not necessarily used on every type.
             const SIZE: usize = $size;
         }
     };
@@ -104,9 +103,41 @@ impl Nonce {
         })
     }
 }
+impl ExportToAidl<SessionResponse> for Nonce {
+    fn export(&self, out: &mut SessionResponse) {
+        out.nonce = self.bytes.to_vec();
+    }
+}
+impl ExportToAidl<PrepareAuthSessionResponse> for Nonce {
+    fn export(&self, out: &mut PrepareAuthSessionResponse) {
+        out.nonce = self.bytes;
+    }
+}
 impl HmacSignable for Nonce {
-    fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()> {
-        generator.update(&self.bytes)
+    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
+        add_bytes(&self.bytes)
+    }
+}
+
+// Define a type for encryption IVs.
+blob_newtype!(Iv, 12);
+impl Iv {
+    /// Securely generate a new IV.
+    pub fn generate() -> Self {
+        Self { bytes: rng::generate_random_buffer::<{ Self::SIZE }>() }
+    }
+}
+impl ExportToAidl<SessionResponse> for Iv {
+    fn export(&self, out: &mut SessionResponse) {
+        out.iv = self.bytes.to_vec();
+    }
+}
+
+// Define a type for tags used in AES-256 encryption.
+blob_newtype!(Aes256Tag, 16);
+impl ExportToAidl<SessionResponse> for Aes256Tag {
+    fn export(&self, out: &mut SessionResponse) {
+        out.tag = self.bytes.to_vec();
     }
 }
 
@@ -138,20 +169,21 @@ pub fn ec_public_key_serialization(
     let group = EcGroup::from_curve_name(NIST_P256_CURVE_NAME)?;
     let mut ctx = BigNumContext::new()?;
     let server_public_key_bytes =
-        private_key.public_key().to_bytes(&group, PointConversionForm::COMPRESSED, &mut ctx)?;
+        private_key.public_key().to_bytes(&group, PointConversionForm::UNCOMPRESSED, &mut ctx)?;
     Ok(server_public_key_bytes)
 }
 
 /// Perform a DH exchange using a private and public key, returning the new private key.
 pub fn perform_ecdh(
-    server_private_key: &PKey<Private>,
+    server_private_key: EcKey<Private>,
     client_public_key_bytes: &[u8],
 ) -> ServiceResult<Key> {
     // Perform all of the crypto operations to produce the new key.
     let pk = (|| {
+        let server_private_key: PKey<Private> = server_private_key.try_into()?;
         let group = EcGroup::from_curve_name(NIST_P256_CURVE_NAME)?;
         let mut ctx = BigNumContext::new()?;
-        let client_public_point = EcPoint::from_bytes(&group, &client_public_key_bytes, &mut ctx)?;
+        let client_public_point = EcPoint::from_bytes(&group, client_public_key_bytes, &mut ctx)?;
         let client_public_key: PKey<Public> =
             EcKey::from_public_key(&group, &client_public_point)?.try_into()?;
         let mut pk_deriver = Deriver::new(&server_private_key)?;
@@ -159,7 +191,7 @@ pub fn perform_ecdh(
         let pk = pk_deriver.derive_to_vec()?;
         Ok(pk)
     })()
-    .map_err(|e| ServiceError::OpenSsl("failed to derive pk", e))?;
+    .wrap_openssl_err("failed to derive pk")?;
     // Convert the resulting key object into a Key instance.
     let len = pk.len();
     Ok(Key {
@@ -174,39 +206,39 @@ pub fn perform_ecdh(
 /// Encrypt a message using AES256-GCM with the given Hmac as a key.
 pub fn encrypt_aes256_gcm(
     key: &Hmac,
-    iv: Option<&[u8]>,
+    iv: &Iv,
     aad: &[u8],
     data: &Secret,
-    tag: &mut [u8],
-) -> Result<Vec<u8>, openssl::error::ErrorStack> {
+) -> Result<(Vec<u8>, Aes256Tag), openssl::error::ErrorStack> {
+    let mut tag = Aes256Tag { bytes: [0u8; Aes256Tag::SIZE] };
     openssl::symm::encrypt_aead(
         Cipher::aes_256_gcm(),
-        key.bytes.as_slice(),
-        iv,
+        &key.bytes,
+        Some(&iv.bytes),
         aad,
         &data.bytes,
-        tag,
+        &mut tag.bytes,
     )
+    .map(|enc_data| (enc_data, tag))
 }
 
 /// Decrypt a message using AES256-GCM with the given Hmac as a key.
-#[allow(dead_code)]
 pub fn decrypt_aes256_gcm(
     key: &Hmac,
-    iv: Option<&[u8]>,
+    iv: &Iv,
     aad: &[u8],
     data: &[u8],
-    tag: &[u8],
+    tag: &Aes256Tag,
 ) -> ServiceResult<Secret> {
     let secret = openssl::symm::decrypt_aead(
         Cipher::aes_256_gcm(),
-        key.bytes.as_slice(),
-        iv,
+        &key.bytes,
+        Some(&iv.bytes),
         aad,
         data,
-        tag,
+        &tag.bytes,
     )
-    .map_err(|e| ServiceError::OpenSsl("decryption operation failed", e))?;
+    .wrap_openssl_err("decryption operation failed")?;
     let len = secret.len();
     Ok(Secret {
         bytes: secret.try_into().map_err(|_| ServiceError::BufferSizeMismatch {
@@ -219,31 +251,38 @@ pub fn decrypt_aes256_gcm(
 
 /// The sender of a message.
 pub enum MessageSender {
-    FINGERGUARD,
-    FPMCU,
+    /// The sender was the finger_guard service.
+    FingerGuard,
+    /// The sender was the FPMCU.
+    Fpmcu,
 }
 impl HmacSignable for MessageSender {
-    fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()> {
+    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
         let name: &[u8] = match self {
-            MessageSender::FINGERGUARD => b"fingerguard",
-            MessageSender::FPMCU => b"fpmcu",
+            MessageSender::FingerGuard => b"finger_guard",
+            MessageSender::Fpmcu => b"fpmcu",
         };
-        generator.update(name)
+        add_bytes(name)
     }
 }
 
 /// The operation this session is performing.
 pub enum SensorSessionType {
-    ENROLL,
-    AUTH,
+    /// Start fingerprint enrollment.
+    Enroll,
+    /// Complete fingerprint enrollment.
+    EnrollFinish,
+    /// Authenticate using fingerprint.
+    Auth,
 }
 impl HmacSignable for SensorSessionType {
-    fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()> {
+    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
         let name: &[u8] = match self {
-            SensorSessionType::ENROLL => b"enroll",
-            SensorSessionType::AUTH => b"auth",
+            SensorSessionType::Enroll => b"enroll",
+            SensorSessionType::EnrollFinish => b"enroll_finish",
+            SensorSessionType::Auth => b"auth",
         };
-        generator.update(name)
+        add_bytes(name)
     }
 }
 
@@ -253,6 +292,39 @@ blob_newtype!(Hmac, 32);
 impl From<Hmac> for Key {
     fn from(value: Hmac) -> Self {
         Self { bytes: value.bytes }
+    }
+}
+// HMACs can also be reported as an authentication result.
+impl From<Hmac> for AuthenticationResult {
+    fn from(value: Hmac) -> Self {
+        // An HMAC is only provided on a successful authentication, so the authenticated bit is
+        // assumed to be true if you're constructing a result from an HMAC.
+        Self { authenticated: true, mac: value.bytes.to_vec() }
+    }
+}
+impl ExportToAidl<SignedHat> for Hmac {
+    fn export(&self, out: &mut SignedHat) {
+        out.mac = self.bytes.to_vec();
+    }
+}
+impl ExportToAidl<HandshakeResponse> for Hmac {
+    fn export(&self, out: &mut HandshakeResponse) {
+        out.pkMac = self.bytes.to_vec();
+    }
+}
+impl ExportToAidl<PrepareAuthSessionResponse> for Hmac {
+    fn export(&self, out: &mut PrepareAuthSessionResponse) {
+        out.mac = self.bytes.to_vec();
+    }
+}
+impl ExportToAidl<PrepareEnrollSessionResponse> for Hmac {
+    fn export(&self, out: &mut PrepareEnrollSessionResponse) {
+        out.mac = self.bytes.to_vec();
+    }
+}
+impl ExportToAidl<FinishEnrollSessionResponse> for Hmac {
+    fn export(&self, out: &mut FinishEnrollSessionResponse) {
+        out.mac = self.bytes.to_vec();
     }
 }
 
@@ -265,7 +337,8 @@ pub struct HmacGenerator {
 
 /// Trait which types can implement to support being used as part of a signed message.
 pub trait HmacSignable {
-    fn update(&self, generator: &mut HmacGenerator) -> ServiceResult<()>;
+    /// Update the HMAC with the relevant bytes from Self.
+    fn update(&self, add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()>;
 }
 
 impl HmacGenerator {
@@ -273,18 +346,14 @@ impl HmacGenerator {
     pub fn new(key: &Key) -> ServiceResult<Self> {
         Ok(Self {
             context: HmacCtx::new(&key.bytes, Md::sha256())
-                .map_err(|e| ServiceError::OpenSsl("unable to initialize hmac", e))?,
+                .wrap_openssl_err("unable to initialize hmac")?,
         })
     }
 
-    /// Update the HMAC with the given chunk of bytes.
-    pub fn update(&mut self, buffer: &[u8]) -> ServiceResult<()> {
-        self.context.update(buffer).map_err(|e| ServiceError::OpenSsl("unable to update hmac", e))
-    }
-
     /// Update the HMAC with the given signable object.
-    pub fn update_with(&mut self, signable: &impl HmacSignable) -> ServiceResult<()> {
-        signable.update(self)
+    pub fn update(&mut self, signable: &impl HmacSignable) -> ServiceResult<()> {
+        signable
+            .update(|bytes| self.context.update(bytes).wrap_openssl_err("unable to update hmac"))
     }
 
     /// Complete the generation of the HMAC, returning the final result.
@@ -292,30 +361,27 @@ impl HmacGenerator {
         let mut hmac = Hmac { bytes: Default::default() };
         self.context
             .finalize(hmac.bytes.as_mut_slice())
-            .map_err(|e| ServiceError::OpenSsl("unable to finalize hmac", e))?;
+            .wrap_openssl_err("unable to finalize hmac")?;
         Ok(hmac)
     }
+}
 
-    /// Compute an HMAC using the given key and buffer.
-    ///
-    /// This is a useful helper method that simplifies the very common case of
-    /// computing an HMAC using a single pre-existing buffer of bytes.
-    pub fn compute(key: &Key, buffer: &[u8]) -> ServiceResult<Hmac> {
-        let mut generator = Self::new(key)?;
-        generator.update(buffer)?;
-        Ok(generator.complete()?)
-    }
-
-    /// Compute an HMAC using the given key and signable object.
-    ///
-    /// This is a useful helper method that simplifies the very common case of
-    /// computing an HMAC using a single pre-existing object.
-    pub fn compute_with(key: &Key, signable: &impl HmacSignable) -> ServiceResult<Hmac> {
-        let mut generator = Self::new(key)?;
-        generator.update_with(signable)?;
-        Ok(generator.complete()?)
+/// Macro which computes an HMAC from a number of HMAC signables.
+///
+/// This is a convenience wrapper that does a "new + update*N + complete" call but in a single
+/// compact invocation. This behaves like a function but unlike a function it takes a variable
+/// number of arguments.
+#[macro_export]
+macro_rules! _compute_hmac {
+    ($key:expr, $($signable:expr),*) => {
+        (|| {
+            let mut generator = $crate::crypto::HmacGenerator::new($key)?;
+            $(generator.update($signable)?;)*
+            generator.complete()
+        })()
     }
 }
+pub use _compute_hmac as compute_hmac;
 
 /// Helper to compute the HMAC for the enrollment/authentication
 /// session messages from this service or from the sensor.
@@ -325,17 +391,162 @@ pub fn sensor_session_message_hmac(
     sender: MessageSender,
     session_type: SensorSessionType,
     ssi: &SensorStateIndex,
-    session_counter: &SensorSessionCounter,
 ) -> ServiceResult<Hmac> {
     //
     // Compute mac as HMAC_SHA256(key, msg) where
-    // msg = nonce || user_id || sender_name || session_name || session_counter
+    // msg = nonce || user_id || sender_name || session_name
     //
-    let mut generator = HmacGenerator::new(key)?;
-    generator.update_with(nonce)?;
-    generator.update_with(ssi)?;
-    generator.update_with(&sender)?;
-    generator.update_with(&session_type)?;
-    generator.update_with(session_counter)?;
-    Ok(generator.complete()?)
+    compute_hmac!(key, nonce, ssi, &sender, &session_type)
+}
+
+#[cfg(test)]
+mod test {
+    use super::{
+        compute_hmac, decrypt_aes256_gcm, ec_keygen, ec_public_key_serialization,
+        encrypt_aes256_gcm, perform_ecdh, Aes256Tag, Hmac, HmacGenerator, HmacSignable, Iv, Key,
+        Secret,
+    };
+    use crate::error::ServiceResult;
+    use std::array;
+
+    // Struct used in tests to allow arbitrary blobs to be supplied to the HMAC generator.
+    struct TestBlob(&'static [u8]);
+    impl HmacSignable for TestBlob {
+        fn update(
+            &self,
+            mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>,
+        ) -> ServiceResult<()> {
+            add_bytes(self.0)
+        }
+    }
+
+    #[test]
+    fn test_empty_hmac() {
+        let key = Key { bytes: [0; 32] };
+        let generator = HmacGenerator::new(&key).expect("could not construct HMAC generator");
+        let hmac = generator.complete().expect("HMAC computation failed");
+        let expected = [
+            0xB6, 0x13, 0x67, 0x9A, 0x08, 0x14, 0xD9, 0xEC, 0x77, 0x2F, 0x95, 0xD7, 0x78, 0xC3,
+            0x5F, 0xC5, 0xFF, 0x16, 0x97, 0xC4, 0x93, 0x71, 0x56, 0x53, 0xC6, 0xC7, 0x12, 0x14,
+            0x42, 0x92, 0xC5, 0xAD,
+        ];
+        assert_eq!(hmac.bytes, expected);
+    }
+
+    #[test]
+    fn test_basic_hmac() {
+        let key = Key { bytes: array::from_fn(|i| (i + 1) as u8) };
+        let mut generator = HmacGenerator::new(&key).expect("could not construct HMAC generator");
+        generator.update(&TestBlob(b"Hello, World!")).expect("HMAC update failed");
+        let hmac = generator.complete().expect("HMAC computation failed");
+        let expected = [
+            0x07, 0xF1, 0xBF, 0xCB, 0x5A, 0x28, 0xB0, 0xF4, 0x52, 0x75, 0xA7, 0x29, 0x07, 0xB0,
+            0xE8, 0x45, 0x21, 0xF6, 0xEF, 0xE9, 0xD4, 0xFD, 0xE3, 0xDB, 0xE5, 0xED, 0x5E, 0xCE,
+            0x1A, 0x99, 0x8B, 0x9E,
+        ];
+        assert_eq!(hmac.bytes, expected);
+    }
+
+    #[test]
+    fn test_compute_hmac() {
+        let key = Key { bytes: array::from_fn(|i| (i + 1) as u8) };
+        let hmac =
+            compute_hmac!(&key, &TestBlob(b"Hello, World!")).expect("HMAC computation failed");
+        let expected = [
+            0x07, 0xF1, 0xBF, 0xCB, 0x5A, 0x28, 0xB0, 0xF4, 0x52, 0x75, 0xA7, 0x29, 0x07, 0xB0,
+            0xE8, 0x45, 0x21, 0xF6, 0xEF, 0xE9, 0xD4, 0xFD, 0xE3, 0xDB, 0xE5, 0xED, 0x5E, 0xCE,
+            0x1A, 0x99, 0x8B, 0x9E,
+        ];
+        assert_eq!(hmac.bytes, expected);
+    }
+
+    #[test]
+    fn test_multi_part_hmac() {
+        let key = Key { bytes: array::from_fn(|i| (i + 1) as u8) };
+        let mut generator = HmacGenerator::new(&key).expect("could not construct HMAC generator");
+        generator.update(&TestBlob(b"Hello")).expect("HMAC update 1 failed");
+        generator.update(&TestBlob(b", ")).expect("HMAC update 2 failed");
+        generator.update(&TestBlob(b"World")).expect("HMAC update 3 failed");
+        generator.update(&TestBlob(b"!")).expect("HMAC update 4 failed");
+        let hmac = generator.complete().expect("HMAC computation failed");
+        let expected = [
+            0x07, 0xF1, 0xBF, 0xCB, 0x5A, 0x28, 0xB0, 0xF4, 0x52, 0x75, 0xA7, 0x29, 0x07, 0xB0,
+            0xE8, 0x45, 0x21, 0xF6, 0xEF, 0xE9, 0xD4, 0xFD, 0xE3, 0xDB, 0xE5, 0xED, 0x5E, 0xCE,
+            0x1A, 0x99, 0x8B, 0x9E,
+        ];
+        assert_eq!(hmac.bytes, expected);
+    }
+
+    #[test]
+    fn test_multi_part_compute_hmac() {
+        let key = Key { bytes: array::from_fn(|i| (i + 1) as u8) };
+        let hmac = compute_hmac!(
+            &key,
+            &TestBlob(b"Hello"),
+            &TestBlob(b", "),
+            &TestBlob(b"World"),
+            &TestBlob(b"!")
+        )
+        .expect("HMAC computation failed");
+        let expected = [
+            0x07, 0xF1, 0xBF, 0xCB, 0x5A, 0x28, 0xB0, 0xF4, 0x52, 0x75, 0xA7, 0x29, 0x07, 0xB0,
+            0xE8, 0x45, 0x21, 0xF6, 0xEF, 0xE9, 0xD4, 0xFD, 0xE3, 0xDB, 0xE5, 0xED, 0x5E, 0xCE,
+            0x1A, 0x99, 0x8B, 0x9E,
+        ];
+        assert_eq!(hmac.bytes, expected);
+    }
+
+    #[test]
+    fn test_key_exchange() {
+        // Generate two keys.
+        let client_private = ec_keygen().expect("client keygen failed");
+        let server_private = ec_keygen().expect("server keygen failed");
+        // Do a Diffie-Hellman exchange.
+        let client_public = ec_public_key_serialization(&client_private)
+            .expect("could not get client public key bytes");
+        let server_public = ec_public_key_serialization(&server_private)
+            .expect("could not get server public key bytes");
+        let client_key = perform_ecdh(client_private, server_public.as_slice())
+            .expect("client handshake failed");
+        let server_key = perform_ecdh(server_private, client_public.as_slice())
+            .expect("server handshake failed");
+        // We should now have matching keys.
+        assert_eq!(client_key.bytes, server_key.bytes);
+    }
+
+    #[test]
+    fn test_encrypt_round_trip() {
+        let key = Key { bytes: array::from_fn(|i| i as u8 + 1) };
+        let hmac = compute_hmac!(&key, &TestBlob(b"something")).expect("HMAC computation failed");
+        let iv = Iv { bytes: array::from_fn(|i| i as u8) };
+        let plaintext = Secret { bytes: array::from_fn(|i| i as u8) };
+        let (ciphertext, tag) =
+            encrypt_aes256_gcm(&hmac, &iv, b"some_aad", &plaintext).expect("encryption failed");
+        assert_ne!(plaintext.bytes, ciphertext.as_slice());
+        let decrypted = decrypt_aes256_gcm(&hmac, &iv, b"some_aad", &ciphertext, &tag)
+            .expect("decryption failed");
+        assert_eq!(plaintext.bytes, decrypted.bytes);
+    }
+
+    #[test]
+    fn test_decrypt_fails() {
+        let key = Key { bytes: array::from_fn(|i| i as u8 + 1) };
+        let hmac = compute_hmac!(&key, &TestBlob(b"something")).expect("HMAC computation failed");
+        let iv = Iv { bytes: array::from_fn(|i| i as u8) };
+        let plaintext = Secret { bytes: array::from_fn(|i| i as u8) };
+        let (ciphertext, tag) =
+            encrypt_aes256_gcm(&hmac, &iv, b"some_aad", &plaintext).expect("encryption failed");
+        decrypt_aes256_gcm(&Hmac { bytes: [0; 32] }, &iv, b"some_aad", &ciphertext, &tag)
+            .err()
+            .expect("decrypt worked with bad key");
+        decrypt_aes256_gcm(&hmac, &Iv { bytes: [0; 12] }, b"some_aad", &ciphertext, &tag)
+            .err()
+            .expect("decrypt worked with bad IV");
+        decrypt_aes256_gcm(&hmac, &iv, b"bad_aad", &ciphertext, &tag)
+            .err()
+            .expect("decrypt worked with bad AAD");
+        decrypt_aes256_gcm(&hmac, &iv, b"some_aad", &ciphertext, &Aes256Tag { bytes: [0; 16] })
+            .err()
+            .expect("decrypt worked with bad tag");
+    }
 }

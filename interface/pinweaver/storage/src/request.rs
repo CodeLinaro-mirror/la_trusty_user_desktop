@@ -15,8 +15,11 @@
  */
 //! v1 storage request
 
-use super::{LargeSecretInfo, LeafContents, LeafId, LeafSet, TreeParams};
-use crate::util::{serde_enums, serde_fields, serde_zerocopy, SerdeOption};
+use super::{LargeSecretInfo, LeafContents, LeafId, LeafSet, Path, TreeParams};
+use crate::{
+    util::{serde_enums, serde_fields, serde_zerocopy, SerdeOption},
+    TreeHash,
+};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 serde_enums! {
@@ -59,6 +62,9 @@ serde_enums! {
 
         /// Remove many leaves in PinWeaver.
         RemoveBulk(LeafSet) = 3,
+
+        /// Handle log replay operations.
+        LogReplay(Path) = 4,
     }
 
     /// Whether to allow an insert with the same leaf ID as in the
@@ -82,7 +88,6 @@ serde_enums! {
 #[derive(Clone, Debug, FromBytes, KnownLayout, Immutable, IntoBytes)]
 #[repr(C)]
 #[cfg_attr(feature = "serde", derive(serde::Deserialize, serde::Serialize))]
-
 pub struct ResetTreeRequest {
     /// The parameters for the newly constructed tree.
     pub tree_params: TreeParams,
@@ -114,6 +119,11 @@ pub struct CommitOpRequest {
     /// Large key info is not included.
     pub start_request: StartOpRequest,
 
+    /// The new HMAC of the leaf returned by PinWeaver.
+    ///
+    /// Zeroes if being removed.
+    pub new_leaf_hmac: TreeHash,
+
     /// The new contents of the leaf returned by PinWeaver.
     ///
     /// Empty if being removed.
@@ -121,7 +131,7 @@ pub struct CommitOpRequest {
 }
 
 serde_fields!(
-    CommitOpRequest { start_request, new_leaf_contents },
+    CommitOpRequest { start_request, new_leaf_hmac, new_leaf_contents },
     InsertOpRequest { leaf_id, mode, large_key_info },
 );
 serde_zerocopy!(ResetTreeRequest);

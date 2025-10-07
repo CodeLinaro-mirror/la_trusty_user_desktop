@@ -1,7 +1,7 @@
 //! PinWeaver response-only types.
 
 use super::{
-    request, Hash, Secret, TimeDiff, Timestamp, TreeParams, UnimportedLeafDataSizeError,
+    request, Hash, LogEntry, Secret, TimeDiff, Timestamp, TreeParams, UnimportedLeafDataSizeError,
     WithUnimportedLeafData, PROTOCOL_VERSION,
 };
 use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes, KnownLayout, Unaligned, LE, U16, U32};
@@ -68,7 +68,10 @@ impl<R: ?Sized + ResponseData> Response<R> {
         }
         if !matches!(
             self.header.result_code,
-            ResultCode::Success | ResultCode::SuccessWithIncrement
+            ResultCode::Success
+                | ResultCode::SuccessWithIncrement
+                | ResultCode::LowentAuthFailed
+                | ResultCode::RateLimitReached
         ) {
             return Err(Error::ResultCode(self.header.result_code));
         }
@@ -80,7 +83,11 @@ impl<R: ?Sized + ResponseData> Response<R> {
                 received: received_data_size,
             });
         }
-        self.data.check_consistency(tree_params)
+        // An empty unimported leaf is returned for ResultCode::RateLimitReached.
+        if self.header.result_code != ResultCode::RateLimitReached {
+            self.data.check_consistency(tree_params)?
+        }
+        Ok(())
     }
 }
 
@@ -137,6 +144,20 @@ pub struct ResponseHeader {
     pub root: Hash,
 }
 
+/// Intermediate type when parsing responses since the data may be empty on error.
+#[derive(Debug, FromBytes, IntoBytes, KnownLayout, Immutable, Unaligned)]
+#[repr(C)]
+pub struct UnparsedResponse(pub [u8]);
+
+impl ResponseData for UnparsedResponse {
+    type RequestData = request::UnparsedRequest;
+
+    /// Checks the validity of the message-type-specific data.
+    fn check_consistency(&self, _tree_params: &TreeParams) -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 /// The response data from resetting a tree.
 ///
 /// No extra data comes with the response.
@@ -177,6 +198,8 @@ pub type TryAuth = WithUnimportedLeafData<TryAuthHeader>;
 ///
 /// The unimported leaf is used for the `LowentAuthfailed` and `Success` return codes.
 // TODO: b/359374997 - confirm that unimported leaf data validation still works for other errors.
+#[derive(Clone, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
 pub struct TryAuthHeader {
     /// Used for the `RateLimitReached` return code only.
     pub seconds_to_wait: TimeDiff,
@@ -190,6 +213,42 @@ pub struct TryAuthHeader {
 
 impl ResponsePart for TryAuthHeader {
     type RequestData = request::TryAuth;
+}
+
+/// Reset auth response data.
+pub type ResetAuth = WithUnimportedLeafData<ResetAuthHeader>;
+
+/// The portion reset auth response data before the unimported leaf.
+#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct ResetAuthHeader {}
+
+impl ResponsePart for ResetAuthHeader {
+    type RequestData = request::ResetAuth;
+}
+
+/// Get log response.
+#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct GetLog {
+    /// The log entries.
+    pub entries: [LogEntry],
+}
+
+impl ResponseData for GetLog {
+    type RequestData = request::GetLog;
+}
+
+/// Log replay response data.
+pub type LogReplay = WithUnimportedLeafData<LogReplayHeader>;
+
+/// The portion of log replay response data before the unimported leaf.
+#[derive(Debug, FromBytes, IntoBytes, Immutable, KnownLayout, Unaligned)]
+#[repr(C)]
+pub struct LogReplayHeader {}
+
+impl ResponsePart for LogReplayHeader {
+    type RequestData = request::LogReplay;
 }
 
 /// Info about the PinWeaver system.
@@ -206,9 +265,7 @@ impl ResponseData for SysInfo {
 
 /// A PinWeaver result code.
 // TODO: https://github.com/kupiakos/open-enum/issues/27 - use open_enum when it supports U32<LE>
-#[derive(
-    Clone, Copy, Debug, FromBytes, IntoBytes, Immutable, KnownLayout, PartialEq, Eq, Unaligned,
-)]
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout, PartialEq, Eq, Unaligned)]
 #[repr(transparent)]
 pub struct ResultCode(pub U32<LE>);
 
@@ -355,8 +412,14 @@ impl ResultCode {
 
 impl std::fmt::Display for ResultCode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.description())
+        write!(f, "{:05x}: {}", self.0, self.description())
     }
 }
 
 impl std::error::Error for ResultCode {}
+
+impl std::fmt::Debug for ResultCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self, f)
+    }
+}
