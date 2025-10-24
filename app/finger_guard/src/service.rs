@@ -1,0 +1,1307 @@
+/*
+ * Copyright (C) 2025 The Android Open Source Project
+ *
+ * Licensed under the Apache License, Version 2.0 (the "License");
+ * you may not use this file except in compliance with the License.
+ * You may obtain a copy of the License at
+ *
+ *      http://www.apache.org/licenses/LICENSE-2.0
+ *
+ * Unless required by applicable law or agreed to in writing, software
+ * distributed under the License is distributed on an "AS IS" BASIS,
+ * WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+ * See the License for the specific language governing permissions and
+ * limitations under the License.
+ */
+
+//! Implementation of the IFingerGuard service interface.
+
+use crate::aidl;
+use crate::crypto::{self, HmacSignable, MapOpenSslErrExt};
+use crate::error::{ServiceError, ServiceResult};
+use crate::hat::{AuthenticatorType, UnsignedHat, EMPTY_HAT};
+use crate::identifiers::{AuthenticatorId, SecureUserId, SensorStateIndex};
+use crate::lockout::{self, AuthRateLimiter, MapLockoutStatusErrExt};
+use crate::rng;
+use crate::time::{Clock, Instant};
+use android_desktop_security_finger_guard::aidl::android::desktop::security::finger_guard::{
+    AuthenticationResult::AuthenticationResult, EnrollmentResult::EnrollmentResult,
+    FinishEnrollSessionResponse::FinishEnrollSessionResponse, HandshakeResponse::HandshakeResponse,
+    HardwareAuthToken::HardwareAuthToken, IFingerGuard::IFingerGuard, LockoutStatus::LockoutStatus,
+    PrepareAuthSessionResponse::PrepareAuthSessionResponse,
+    PrepareEnrollSessionResponse::PrepareEnrollSessionResponse, SensorUserPair::SensorUserPair,
+    SessionResponse::SessionResponse,
+};
+use binder::Interface;
+use log::error;
+use once_cell::sync::OnceCell;
+use std::collections::BTreeMap;
+use std::default::Default;
+use std::mem;
+use std::sync::Mutex;
+use std::time::Duration;
+use zerocopy::{FromBytes, Immutable, IntoBytes};
+
+#[derive(FromBytes, IntoBytes, Immutable)]
+#[repr(C)]
+/// Represents the required parameters after the service initializes
+/// through the init handshake.
+pub struct InitParams {
+    pk: crypto::Key,
+    tpm_seed: crypto::Secret,
+}
+impl InitParams {
+    /// The name of the file where init parameters should be stored.
+    pub const FILE_NAME: &str = "finger_guard_init_params";
+}
+
+/// An interface for all of the interactions that the service has with the trusty environment.
+pub trait TrustyEnvironment: Send + Sync + 'static {
+    /// Get a reference to the trusty clock.
+    fn clock(&self) -> &'static dyn Clock;
+    /// Look up the auth token key from keymint.
+    fn get_auth_token_key(&self) -> ServiceResult<crypto::Key>;
+    /// Load the init parameters.
+    fn load_init_params(&self) -> ServiceResult<InitParams>;
+    /// Save the init parameters.
+    fn save_init_params(&self, init_params: &InitParams) -> ServiceResult<()>;
+    /// Load an authenticator ID.
+    fn load_authenticator_id(&self, filename: &str) -> ServiceResult<AuthenticatorId>;
+    /// Save an authenticator ID.
+    fn save_authenticator_id(&self, auth_id: &AuthenticatorId, filename: &str)
+        -> ServiceResult<()>;
+    /// Load a secure user ID.
+    fn load_user_id(&self, filename: &str) -> ServiceResult<SecureUserId>;
+    /// Save a secure user ID.
+    fn save_user_id(&self, user_id: &SecureUserId, filename: &str) -> ServiceResult<()>;
+}
+
+#[derive(Clone, PartialOrd, Ord, Eq, PartialEq)]
+/// Encapsulates a HardwareAuthToken's challenge associated with a SensorStateIndex.
+pub struct AuthTokenChallenge {
+    ssi: SensorStateIndex,
+    challenge: i64,
+}
+
+impl AuthTokenChallenge {
+    const EMPTY: i64 = 0;
+    /// Converts the challenge to an i64.
+    fn challenge(&self) -> i64 {
+        self.challenge
+    }
+}
+
+#[derive(Default)]
+/// Represents the global state of the ongoing sensor session.
+enum SensorSession {
+    #[default]
+    Idle,
+    Enroll,
+    Auth {
+        nonce: crypto::Nonce,
+        challenge: i64,
+    },
+}
+
+/// Implements the `IFingerGuard` AIDL interface for other Trusty apps to call.
+pub struct FingerGuardService<T> {
+    init_params: Mutex<Option<InitParams>>,
+    sk: Mutex<Option<crypto::Key>>,
+    sensor_session: Mutex<SensorSession>,
+    auth_token_key: OnceCell<crypto::Key>,
+    enrollment_challenges: Mutex<BTreeMap<AuthTokenChallenge, Instant>>,
+    used_reset_challenges: Mutex<BTreeMap<AuthTokenChallenge, Instant>>,
+    auth_rate_limiters: Mutex<BTreeMap<SensorStateIndex, AuthRateLimiter>>,
+    trusty: T,
+}
+
+/// The initial message signed by the private key during the handshake.
+struct HandshakeMessage;
+impl HmacSignable for HandshakeMessage {
+    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
+        add_bytes(b"tofu")
+    }
+}
+
+impl<T: TrustyEnvironment> FingerGuardService<T> {
+    /// Construct a new instance of the finger guard service using the given Trusty environment.
+    pub fn new(trusty: T) -> Self {
+        Self {
+            init_params: Mutex::new(
+                trusty
+                    .load_init_params()
+                    .inspect_err(|e| error!("failed to load init_params: {e:?}"))
+                    .ok(),
+            ),
+            sk: Mutex::new(None),
+            sensor_session: Default::default(),
+            auth_token_key: OnceCell::new(),
+            enrollment_challenges: Default::default(),
+            used_reset_challenges: Default::default(),
+            auth_rate_limiters: Default::default(),
+            trusty,
+        }
+    }
+
+    fn get_auth_token_key(&self) -> ServiceResult<&crypto::Key> {
+        self.auth_token_key.get_or_try_init(|| self.trusty.get_auth_token_key())
+    }
+
+    fn create_default_arl(&self) -> ServiceResult<AuthRateLimiter> {
+        AuthRateLimiter::new(
+            self.trusty.clock(),
+            lockout::DEFAULT_AUTH_TIMEOUT_WINDOW,
+            lockout::DEFAULT_DELAY_POLICY.to_vec(),
+        )
+    }
+
+    fn init_handshake(&self, client_public_key_bytes: &[u8]) -> ServiceResult<HandshakeResponse> {
+        let mut init_params = self
+            .init_params
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "init_params", mode: "write" })?;
+        if init_params.is_some() {
+            return Err(ServiceError::StateAlreadyExists("init_params"));
+        }
+        let server_private_key = crypto::ec_keygen().wrap_openssl_err("failed to ec keygen")?;
+        let server_public_key_bytes = crypto::ec_public_key_serialization(&server_private_key)
+            .wrap_openssl_err("failed to serialize server public key")?;
+        let pk = crypto::perform_ecdh(server_private_key, client_public_key_bytes)?;
+        // generate random tpm_seed.
+        let tpm_seed = crypto::Secret::generate();
+        let mac = crypto::compute_hmac!(&pk, &HandshakeMessage)?;
+        // save pk and tpm_seed to storage.
+        let new_init_params = InitParams { pk, tpm_seed };
+        self.trusty.save_init_params(&new_init_params)?;
+        *init_params = Some(new_init_params);
+        Ok(aidl::make_handshake_response(server_public_key_bytes, &mac))
+    }
+
+    fn new_session(&self, client_nonce: &[u8]) -> ServiceResult<SessionResponse> {
+        let client_nonce = crypto::Nonce::import(client_nonce)
+            .map_err(|_| ServiceError::InvalidArg("client_nonce"))?;
+        let init_params = self
+            .init_params
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "init_params", mode: "read" })?;
+        let Some(ref init_params) = *init_params else {
+            return Err(ServiceError::StateUnavailable("init_params"));
+        };
+        let mut sk = self
+            .sk
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "write" })?;
+        if sk.is_some() {
+            return Err(ServiceError::StateAlreadyExists("sk"));
+        }
+        let nonce = crypto::Nonce::generate();
+        let new_sk = crypto::compute_hmac!(&init_params.pk, &client_nonce, &nonce)?;
+        let iv = crypto::Iv::generate();
+        let (wrapped_tpm_seed, tag) = crypto::encrypt_aes256_gcm(
+            &new_sk,
+            &iv,
+            b"tpm_seed", // aad = "tpm_seed"
+            &init_params.tpm_seed,
+        )
+        .wrap_openssl_err("failed to encrypt tpm_seed")?;
+        *sk = Some(new_sk.into());
+        Ok(aidl::make_session_response(&nonce, wrapped_tpm_seed, &iv, &tag))
+    }
+
+    fn generate_challenge(&self, sensor_user_pair: &SensorUserPair) -> ServiceResult<i64> {
+        let mut enrollment_challenges = self.enrollment_challenges.try_lock().map_err(|_| {
+            ServiceError::LockAcquire { name: "enrollment_challenges", mode: "write" }
+        })?;
+        let ssi = SensorStateIndex::from(sensor_user_pair);
+        let challenge = rng::generate_random_int!(i64);
+        let valid_until = self.trusty.clock().now()? + Duration::from_secs(60);
+        let ec = AuthTokenChallenge { ssi, challenge };
+        enrollment_challenges.insert(ec, valid_until);
+        Ok(challenge)
+    }
+
+    fn revoke_challenge(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        challenge: i64,
+    ) -> ServiceResult<i64> {
+        let mut enrollment_challenges = self.enrollment_challenges.try_lock().map_err(|_| {
+            ServiceError::LockAcquire { name: "enrollment_challenges", mode: "write" }
+        })?;
+        let ssi = SensorStateIndex::from(sensor_user_pair);
+        let ec = AuthTokenChallenge { ssi, challenge };
+        let now = self.trusty.clock().now()?;
+        enrollment_challenges.remove(&ec).map_or(Ok(AuthTokenChallenge::EMPTY), |valid_until| {
+            if now < valid_until {
+                Ok(ec.challenge())
+            } else {
+                Ok(AuthTokenChallenge::EMPTY)
+            }
+        })
+    }
+
+    fn prepare_enroll_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        hat: &HardwareAuthToken,
+        nonce: &[u8],
+    ) -> ServiceResult<PrepareEnrollSessionResponse> {
+        let sk = self
+            .sk
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
+        let Some(ref sk) = *sk else {
+            return Err(ServiceError::StateUnavailable("sk"));
+        };
+        let mut sensor_session = self
+            .sensor_session
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        if !matches!(*sensor_session, SensorSession::Idle) {
+            return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
+        }
+
+        // revoke_challenge returns the given challenge when it is valid.
+        let challenge = self.revoke_challenge(sensor_user_pair, hat.challenge)?;
+        if challenge == AuthTokenChallenge::EMPTY || challenge != hat.challenge {
+            return Err(ServiceError::StateUnavailable("enrollment challenge"));
+        }
+        // Validate |hat|.
+        let auth_token_key = self.get_auth_token_key()?;
+        let mac = crypto::compute_hmac!(&auth_token_key, hat)?;
+        if mac != hat.mac.as_slice() {
+            return Err(ServiceError::BadMac("hardware auth token"));
+        }
+        // Save the secure user id from the HAT.
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        let sid_file = sensor_state_index.secure_user_id_file_name();
+        let secure_user_id = SecureUserId::from(hat.userId);
+        self.trusty.save_user_id(&secure_user_id, &sid_file)?;
+        // Start a new enroll session.
+        let nonce = crypto::Nonce::import(nonce)?;
+        let hmac = crypto::sensor_session_message_hmac(
+            sk,
+            &nonce,
+            crypto::MessageSender::FingerGuard,
+            crypto::SensorSessionType::Enroll,
+            &sensor_state_index,
+        )?;
+        let response = aidl::make_prepare_enroll_session_response(&hmac);
+        *sensor_session = SensorSession::Enroll;
+        Ok(response)
+    }
+
+    fn finish_enroll_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        result: &EnrollmentResult,
+        nonce: &[u8],
+    ) -> ServiceResult<FinishEnrollSessionResponse> {
+        let sk = self
+            .sk
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
+        let Some(ref sk) = *sk else {
+            return Err(ServiceError::StateUnavailable("sk"));
+        };
+        let mut sensor_session = self
+            .sensor_session
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        if !matches!(*sensor_session, SensorSession::Enroll) {
+            return Err(ServiceError::StateUnavailable("ongoing enroll session"));
+        };
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        // Close the session.
+        let _ = mem::take(&mut *sensor_session);
+        // If the enrollment succeeds, compute a sensor message mac with |sensor_challenge|.
+        // Otherwise, return an empty response.
+        if result.enrolled {
+            let nonce = crypto::Nonce::import(nonce)?;
+            let hmac = crypto::sensor_session_message_hmac(
+                sk,
+                &nonce,
+                crypto::MessageSender::FingerGuard,
+                crypto::SensorSessionType::EnrollFinish,
+                &sensor_state_index,
+            )?;
+            // Generate and save a new AuthenticatorId.
+            let authenticator_id = AuthenticatorId::generate_random();
+            let file_name = sensor_state_index.authenticator_id_file_name();
+            self.trusty.save_authenticator_id(&authenticator_id, &file_name)?;
+            // Create a new auth limiter and keep it in the memory.
+            let mut auth_rate_limiters = self.auth_rate_limiters.try_lock().map_err(|_| {
+                ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" }
+            })?;
+            let arl = self.create_default_arl()?;
+            auth_rate_limiters.insert(sensor_state_index, arl);
+            let response = aidl::make_finish_enroll_session_response(&hmac);
+            Ok(response)
+        } else {
+            Ok(FinishEnrollSessionResponse::default())
+        }
+    }
+
+    fn prepare_auth_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        challenge: i64,
+        nonce: &[u8],
+    ) -> ServiceResult<PrepareAuthSessionResponse> {
+        let sk = self
+            .sk
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
+        let Some(ref sk) = *sk else {
+            return Err(ServiceError::StateUnavailable("sk"));
+        };
+        let mut sensor_session = self
+            .sensor_session
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        if !matches!(*sensor_session, SensorSession::Idle) {
+            return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
+        }
+        // Record the attempt with the auth rate limiter then start a new auth session.
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        let mut auth_rate_limiters = self
+            .auth_rate_limiters
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" })?;
+        let arl = auth_rate_limiters
+            .get_mut(&sensor_state_index)
+            .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
+        // If the attempt is not rate limited, the current attempt count is returned and
+        // ignored for now.
+        let _ = arl.increment_attempt_counter().wrap_lockout_status_err()?;
+        let nonce = crypto::Nonce::import(nonce)?;
+        let hmac = crypto::sensor_session_message_hmac(
+            sk,
+            &nonce,
+            crypto::MessageSender::FingerGuard,
+            crypto::SensorSessionType::Auth,
+            &sensor_state_index,
+        )?;
+        let nonce = crypto::Nonce::generate();
+        let response = aidl::make_prepare_auth_session_response(&nonce, &hmac);
+        *sensor_session = SensorSession::Auth { nonce, challenge };
+        Ok(response)
+    }
+
+    fn finish_auth_session(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        result: &AuthenticationResult,
+    ) -> ServiceResult<HardwareAuthToken> {
+        let sk = self
+            .sk
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sk", mode: "read" })?;
+        let Some(ref sk) = *sk else {
+            return Err(ServiceError::StateUnavailable("sk"));
+        };
+        let mut sensor_session = self
+            .sensor_session
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "sensor_session", mode: "write" })?;
+        if !matches!(*sensor_session, SensorSession::Auth { .. }) {
+            return Err(ServiceError::StateUnavailable("no ongoing auth session"));
+        }
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        // Close the session.
+        let session = mem::take(&mut *sensor_session);
+        let SensorSession::Auth { ref nonce, challenge } = session else {
+            return Err(ServiceError::StateUnavailable("no ongoing auth session"));
+        };
+        // If the authentication succeeds, validate the mac is indeed from the sensor.
+        if result.authenticated {
+            let hmac = crypto::sensor_session_message_hmac(
+                sk,
+                nonce,
+                crypto::MessageSender::Fpmcu,
+                crypto::SensorSessionType::Auth,
+                &sensor_state_index,
+            )?;
+            // Use a constant-time comparison to avoid timing attacks against
+            // the session hmac. This would be difficult to exploit anyway
+            // because retries are not possible, but better safe than sorry.
+            if hmac != result.mac.as_slice() {
+                return Err(ServiceError::BadMac("authentication result"));
+            }
+            // Get the auth rate limiter and clear the counter.
+            let mut auth_rate_limiters = self.auth_rate_limiters.try_lock().map_err(|_| {
+                ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" }
+            })?;
+            let arl = auth_rate_limiters
+                .get_mut(&sensor_state_index)
+                .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
+            arl.reset_attempt_counter();
+
+            // Produce a valid HAT signed by the auth token key.
+            let auth_token_key = self.get_auth_token_key()?;
+            let aid_file_name = sensor_state_index.authenticator_id_file_name();
+            let sid_file_name = sensor_state_index.secure_user_id_file_name();
+            let authenticator_id = self.trusty.load_authenticator_id(&aid_file_name)?;
+            let secure_user_id = self.trusty.load_user_id(&sid_file_name)?;
+            let hat = UnsignedHat::new(
+                challenge,
+                secure_user_id,
+                authenticator_id,
+                AuthenticatorType::FINGERPRINT,
+                self.trusty.clock().now()?,
+            );
+            let hat = hat.sign(auth_token_key)?;
+            Ok(hat)
+        } else {
+            Ok(EMPTY_HAT)
+        }
+    }
+
+    fn read_authenticator_id(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+    ) -> ServiceResult<AuthenticatorId> {
+        let index = SensorStateIndex::from(sensor_user_pair);
+        let file_name = index.authenticator_id_file_name();
+        // Treat read failure as there is no authenticator id and use the default
+        // value of 0.
+        let authenticator_id = self
+            .trusty
+            .load_authenticator_id(&file_name)
+            .inspect_err(|e| error!("failed to read authenticator id: {e:?}"))
+            .unwrap_or_default();
+        Ok(authenticator_id)
+    }
+
+    fn generate_authenticator_id(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+    ) -> ServiceResult<AuthenticatorId> {
+        let authenticator_id = AuthenticatorId::generate_random();
+        let index = SensorStateIndex::from(sensor_user_pair);
+        let file_name = index.authenticator_id_file_name();
+        self.trusty.save_authenticator_id(&authenticator_id, &file_name)?;
+        Ok(authenticator_id)
+    }
+
+    fn get_lockout_status(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+    ) -> ServiceResult<LockoutStatus> {
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        // Get the auth rate limiter and clear the counter.
+        let auth_rate_limiters = self
+            .auth_rate_limiters
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "read" })?;
+        let Some(arl) = auth_rate_limiters.get(&sensor_state_index) else {
+            // When the rate limiter is not found, either there is no previous enrollment,
+            // or the TA is freshly rebooted and requiring a knowledge factor authentiction.
+            // Either case, return PermanentLockout.
+            return Ok(LockoutStatus::PermanentLockout(true));
+        };
+        let status = match arl.get_lockout_status() {
+            None => LockoutStatus::Available(true),
+            // If the clock is not available, the rate limiter fail closed
+            Some(lockout::LockoutStatus::Unknown) => LockoutStatus::PermanentLockout(true),
+            Some(lockout::LockoutStatus::Permanent) => LockoutStatus::PermanentLockout(true),
+            Some(lockout::LockoutStatus::Timed(duration)) => LockoutStatus::TimedLockoutMillis(
+                i64::try_from(duration.as_millis()).unwrap_or(i64::MAX),
+            ),
+        };
+        Ok(status)
+    }
+
+    fn reset_lockout(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        hat: &HardwareAuthToken,
+    ) -> ServiceResult<()> {
+        // Check |hat| is recently minted, at most one minutes old.
+        static SHELF_LIFE: Duration = Duration::from_secs(60);
+        let now = self.trusty.clock().now()?;
+        let hat_minted_at = Instant::from(hat);
+        if now > hat_minted_at + SHELF_LIFE {
+            return Err(ServiceError::InvalidArg("Stale hardware auth token"));
+        }
+        // Check |hat| contains a unique challenge. Reject any retried HAT
+        // before HMAC computation.
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        let reset_challenge =
+            AuthTokenChallenge { ssi: sensor_state_index, challenge: hat.challenge };
+        let mut used_reset_challenges = self.used_reset_challenges.try_lock().map_err(|_| {
+            ServiceError::LockAcquire { name: "used_reset_challenges", mode: "write" }
+        })?;
+        used_reset_challenges.retain(|_, minted_at| now <= *minted_at + SHELF_LIFE);
+        if used_reset_challenges.contains_key(&reset_challenge) {
+            return Err(ServiceError::InvalidArg("Reused hardware auth token challenge"));
+        }
+        used_reset_challenges.insert(reset_challenge, hat_minted_at);
+        // Validate |hat|.
+        let auth_token_key = self.get_auth_token_key()?;
+        let mac = crypto::compute_hmac!(&auth_token_key, hat)?;
+        if mac != hat.mac.as_slice() {
+            return Err(ServiceError::BadMac("hardware auth token"));
+        }
+        // Decide the reset behavior based on the |hat|'s authenticator type:
+        //     1. Password.
+        //        A knowledge factor (i.e. stronger factor) has been used. Both the
+        //        attempt counter and the timeout time needs reset --> a new rate limiter is
+        //        created.
+        //     2. Fingerprint (or another biometrics authenticator type value in the future).
+        //        Only reset the attempt counter. --> an existing rate limiter is required, and
+        //        only reset its attempt counter.
+        let mut auth_rate_limiters = self
+            .auth_rate_limiters
+            .try_lock()
+            .map_err(|_| ServiceError::LockAcquire { name: "auth_rate_limiters", mode: "write" })?;
+        let auth_type = AuthenticatorType::from(hat);
+        match auth_type {
+            AuthenticatorType::PASSWORD => {
+                auth_rate_limiters.insert(sensor_state_index, self.create_default_arl()?);
+            }
+            AuthenticatorType::FINGERPRINT => {
+                let arl = auth_rate_limiters
+                    .get_mut(&sensor_state_index)
+                    .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
+                arl.reset_attempt_counter();
+            }
+            _ => {
+                return Err(ServiceError::InvalidArg(
+                    "Invalid hardware auth token authenticator type",
+                ));
+            }
+        }
+        Ok(())
+    }
+}
+
+// Generically convert a service result into a binder result.
+//
+// If the result is an error this will also log it as the conversion is lossy and otherwise
+// information will be lost.
+fn service_result_to_binder_result<T>(
+    op_name: &str,
+    result: ServiceResult<T>,
+) -> binder::Result<T> {
+    result.inspect_err(|e| error!("{op_name} failed: {e:?}")).map_err(|e| match e {
+        ServiceError::StateAlreadyExists(..) => binder::StatusCode::ALREADY_EXISTS.into(),
+        _ => binder::StatusCode::FAILED_TRANSACTION.into(),
+    })
+}
+
+impl<T: TrustyEnvironment> Interface for FingerGuardService<T> {}
+
+impl<T: TrustyEnvironment> IFingerGuard for FingerGuardService<T> {
+    fn initHandshake(&self, client_public_key: &[u8]) -> binder::Result<HandshakeResponse> {
+        service_result_to_binder_result(
+            "initHandshake",
+            Self::init_handshake(self, client_public_key),
+        )
+    }
+    fn newSession(&self, client_nonce: &[u8]) -> binder::Result<SessionResponse> {
+        service_result_to_binder_result("newSession", Self::new_session(self, client_nonce))
+    }
+    fn generateChallenge(&self, sensor_user_pair: &SensorUserPair) -> binder::Result<i64> {
+        service_result_to_binder_result(
+            "generateChallenge",
+            Self::generate_challenge(self, sensor_user_pair),
+        )
+    }
+    fn revokeChallenge(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        challenge: i64,
+    ) -> binder::Result<i64> {
+        service_result_to_binder_result(
+            "revokeChallenge",
+            Self::revoke_challenge(self, sensor_user_pair, challenge),
+        )
+    }
+    fn prepareEnrollSession(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        hat: &HardwareAuthToken,
+        nonce: &[u8],
+    ) -> binder::Result<PrepareEnrollSessionResponse> {
+        service_result_to_binder_result(
+            "prepareEnrollSession",
+            Self::prepare_enroll_session(self, sensor_user_pair, hat, nonce),
+        )
+    }
+    fn finishEnrollSession(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        result: &EnrollmentResult,
+        nonce: &[u8],
+    ) -> binder::Result<FinishEnrollSessionResponse> {
+        service_result_to_binder_result(
+            "finishEnrollSession",
+            Self::finish_enroll_session(self, sensor_user_pair, result, nonce),
+        )
+    }
+    fn prepareAuthSession(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        challenge: i64,
+        nonce: &[u8],
+    ) -> binder::Result<PrepareAuthSessionResponse> {
+        service_result_to_binder_result(
+            "prepareAuthSession",
+            Self::prepare_auth_session(self, sensor_user_pair, challenge, nonce),
+        )
+    }
+    fn finishAuthSession(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        result: &AuthenticationResult,
+    ) -> binder::Result<HardwareAuthToken> {
+        service_result_to_binder_result(
+            "finishAuthSession",
+            Self::finish_auth_session(self, sensor_user_pair, result),
+        )
+    }
+    fn getAuthenticatorId(&self, sensor_user_pair: &SensorUserPair) -> binder::Result<i64> {
+        service_result_to_binder_result(
+            "getAuthenticatorId",
+            Self::read_authenticator_id(self, sensor_user_pair).map(|id| id.into()),
+        )
+    }
+    fn newAuthenticatorId(&self, sensor_user_pair: &SensorUserPair) -> binder::Result<i64> {
+        service_result_to_binder_result(
+            "newAuthenticatorId",
+            Self::generate_authenticator_id(self, sensor_user_pair).map(|id| id.into()),
+        )
+    }
+    fn getLockoutStatus(&self, sensor_user_pair: &SensorUserPair) -> binder::Result<LockoutStatus> {
+        service_result_to_binder_result(
+            "getLockoutStatus",
+            Self::get_lockout_status(self, sensor_user_pair),
+        )
+    }
+    fn resetLockout(
+        &self,
+        sensor_user_pair: &SensorUserPair,
+        hat: &HardwareAuthToken,
+    ) -> binder::Result<()> {
+        service_result_to_binder_result(
+            "resetLockoutStatus",
+            Self::reset_lockout(self, sensor_user_pair, hat),
+        )
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::FingerGuardService;
+    use crate::crypto;
+    use crate::error::ServiceResult;
+    use crate::fake::{SimulatedClock, SimulatedTrusty};
+    use crate::hat::{AuthenticatorType, UnsignedHat};
+    use crate::identifiers::{AuthenticatorId, SecureUserId};
+    use crate::lockout;
+    use crate::rng;
+    use crate::service::{InitParams, TrustyEnvironment};
+    use crate::time::{Clock, Instant};
+    use android_desktop_security_finger_guard::aidl::android::desktop::security::finger_guard::{
+        AuthenticationResult::AuthenticationResult, EnrollmentResult::EnrollmentResult,
+        LockoutStatus::LockoutStatus, SensorUserPair::SensorUserPair,
+    };
+    use std::array;
+    use std::time::Duration;
+    use zerocopy::{FromBytes, IntoBytes};
+
+    // Setup a service with a random auth_token_key and carried out a simulated
+    // session establishment with the service, returns the simulated clock, the service, the auth
+    // token key, and the session key.
+    fn service_setup(
+    ) -> (&'static SimulatedClock, FingerGuardService<SimulatedTrusty>, crypto::Key, crypto::Key)
+    {
+        let auth_token_key_bytes = rng::generate_random_vec::<32>();
+        let auth_token_key = crypto::Key::read_from_bytes(&auth_token_key_bytes).unwrap();
+        let init_params = InitParams {
+            pk: crypto::Key::read_from_bytes(&array::from_fn::<_, 32, _>(|x| x as u8 + 1)).unwrap(),
+            tpm_seed: crypto::Secret::read_from_bytes(&array::from_fn::<_, 32, _>(|x| x as u8 + 2))
+                .unwrap(),
+        };
+        let trusty = SimulatedTrusty::new();
+        trusty.set_auth_token_key(&auth_token_key);
+        trusty.save_init_params(&init_params).unwrap();
+        let clock = trusty.simulated_clock();
+        let service = FingerGuardService::new(trusty);
+
+        let client_nonce_bytes = rng::generate_random_vec::<32>();
+        let client_nonce = crypto::Nonce::import(&client_nonce_bytes).unwrap();
+        let session_response = service.new_session(client_nonce_bytes.as_slice()).unwrap();
+        let server_nonce = crypto::Nonce::import(&session_response.nonce).unwrap();
+        let sk = crypto::compute_hmac!(&init_params.pk, &client_nonce, &server_nonce).unwrap();
+
+        // Decrypt the wrapped tpm seed, AEAD ensures the decryption succeeds and outputs only
+        // the correct plaintext.
+        let iv = crypto::Iv::read_from_bytes(session_response.iv.as_slice()).unwrap();
+        let tag = crypto::Aes256Tag::read_from_bytes(session_response.tag.as_slice()).unwrap();
+        let encrypted_tpm_seed = session_response.wrappedTpmSeed;
+        let aad = b"tpm_seed";
+        let _ =
+            crypto::decrypt_aes256_gcm(&sk, &iv, aad, encrypted_tpm_seed.as_slice(), &tag).unwrap();
+
+        // Convert the HMAC into a key.
+        let sk = crypto::Key::from(sk);
+        (clock, service, auth_token_key, sk)
+    }
+
+    // Struct used in tests to allow arbitrary blobs to be supplied to the HMAC generator.
+    struct TestBlob<'a>(&'a [u8]);
+    impl<'a> crypto::HmacSignable for TestBlob<'a> {
+        fn update(
+            &self,
+            mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>,
+        ) -> ServiceResult<()> {
+            add_bytes(self.0)
+        }
+    }
+
+    #[test]
+    fn test_no_auth_token_key() {
+        let trusty = SimulatedTrusty::new();
+        let service = FingerGuardService::new(trusty);
+        assert!(service.get_auth_token_key().is_err());
+    }
+
+    #[test]
+    fn test_auth_token_key() {
+        let key_bytes: [u8; 32] = array::from_fn(|x| x as u8);
+        let trusty = SimulatedTrusty::new();
+        trusty.set_auth_token_key(&crypto::Key::read_from_bytes(&key_bytes).unwrap());
+        let service = FingerGuardService::new(trusty);
+        let out_key = service.get_auth_token_key().unwrap();
+        assert_eq!(out_key.as_bytes(), key_bytes);
+    }
+
+    #[test]
+    fn test_service_setup() {
+        let _ = service_setup();
+    }
+
+    #[test]
+    fn test_enrollment_challenges() {
+        let (_, service, _, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        // Generate multiple challenges and revoke them individually.
+        let c1 = service.generate_challenge(&sup).unwrap();
+        assert_ne!(c1, 0_i64);
+        let c2 = service.generate_challenge(&sup).unwrap();
+        assert_ne!(c2, 0_i64);
+        assert_ne!(c1, c2);
+        // Revoke once, return the same challenge.
+        let revoked_c1 = service.revoke_challenge(&sup, c1).unwrap();
+        assert_eq!(c1, revoked_c1);
+        let revoked_c2 = service.revoke_challenge(&sup, c2).unwrap();
+        assert_eq!(c2, revoked_c2);
+        // Revoke the 1st challenge twice, return zero.
+        assert_eq!(service.revoke_challenge(&sup, c1).unwrap(), 0);
+        // Revoke some randome challenge, return zero.
+        assert_eq!(service.revoke_challenge(&sup, 1234_i64).unwrap(), 0);
+    }
+
+    #[test]
+    fn test_authenticator_id() {
+        let (_, service, _, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let id = service.generate_authenticator_id(&sup).unwrap();
+        assert_ne!(i64::from(id), 0);
+        let got_id = service.read_authenticator_id(&sup).unwrap();
+        assert_eq!(id, got_id);
+    }
+
+    #[test]
+    fn test_prepare_enrollment() {
+        let (_, service, auth_token_key, sk) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let session_resp = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+        let hmac = crypto::compute_hmac!(
+            &sk,
+            &TestBlob(&nonce),
+            &TestBlob(&sup.userId.to_be_bytes()),
+            &TestBlob(b"finger_guardenroll")
+        )
+        .unwrap();
+        assert!(hmac == session_resp.mac.as_slice());
+    }
+
+    #[test]
+    fn test_finish_enrollment() {
+        // Setup: prepare_enroll_session should succeed.
+        let (_, service, auth_token_key, sk) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let _ = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+
+        // Test: finish_enroll_session should succeed.
+        let nonce = rng::generate_random_vec::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let finish_resp = service.finish_enroll_session(&sup, &enrollment_result, &nonce).unwrap();
+
+        // Verify: check response hmac should match the computation.
+        let hmac = crypto::compute_hmac!(
+            &sk,
+            &TestBlob(&nonce),
+            &TestBlob(&sup.userId.to_be_bytes()),
+            &TestBlob(b"finger_guardenroll_finish")
+        )
+        .unwrap();
+        assert!(hmac == finish_resp.mac.as_slice());
+        // Ensure the authenticator id updates after enrollment.
+        let new_auth_id = service.read_authenticator_id(&sup).unwrap();
+        assert_ne!(i64::from(new_auth_id), 0);
+    }
+
+    #[test]
+    fn test_prepare_authentication() {
+        // Setup: complete an enroll session: prepare then finish.
+        let (_, service, auth_token_key, sk) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let _ = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = service.finish_enroll_session(&sup, &enrollment_result, &nonce).unwrap();
+
+        // Test: prepare_auth_session should succeed.
+        let challenge = 0xc4a11e49e_i64;
+        let nonce = rng::generate_random_vec::<32>();
+        let prepare_resp = service.prepare_auth_session(&sup, challenge, &nonce).unwrap();
+
+        // Verify: check that response hmac should match the computation.
+        let hmac = crypto::compute_hmac!(
+            &sk,
+            &TestBlob(&nonce),
+            &TestBlob(&sup.userId.to_be_bytes()),
+            &TestBlob(b"finger_guardauth")
+        )
+        .unwrap();
+        assert!(hmac == prepare_resp.mac.as_slice());
+    }
+
+    #[test]
+    fn test_finish_authentication() {
+        // Setup: prepare and finish an enroll session then prepare an auth session.
+        let (_, service, auth_token_key, sk) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let secure_user_id = 0x1337BEEF_i64;
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(secure_user_id),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let _ = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = service.finish_enroll_session(&sup, &enrollment_result, &nonce).unwrap();
+        let auth_id = service.read_authenticator_id(&sup).unwrap();
+        let challenge = 0xc4a11e49e_i64;
+        let nonce = rng::generate_random_vec::<32>();
+        let prepare_resp = service.prepare_auth_session(&sup, challenge, &nonce).unwrap();
+
+        // Test: finish_auth_session with a good auth result should succeed.
+        let hmac = crypto::compute_hmac!(
+            &sk,
+            &TestBlob(&prepare_resp.nonce),
+            &TestBlob(&sup.userId.to_be_bytes()),
+            &TestBlob(b"fpmcuauth")
+        )
+        .unwrap();
+        let auth_result = AuthenticationResult::from(hmac);
+        let valid_hat = service.finish_auth_session(&sup, &auth_result).unwrap();
+
+        // Verify: validate the produced HAT.
+        // `challenge` should be the challenge passed to prepare_auth_session().
+        // `userId` should be the secure user id passed to prepare_enroll_session().
+        // `authenticatorId` should match the one returned by read_authenticator_id().
+        // `timestamp` should match the clock now.
+        // `mac` should match the HAT's MAC computation.
+        assert_eq!(valid_hat.challenge, challenge);
+        assert_eq!(valid_hat.userId, secure_user_id);
+        assert_eq!(valid_hat.authenticatorId, auth_id.into());
+        assert_eq!(valid_hat.timestamp, 0);
+        assert!(
+            crypto::compute_hmac!(&auth_token_key, &valid_hat).unwrap() == valid_hat.mac.as_slice()
+        );
+    }
+
+    #[test]
+    fn test_prepare_auth_session_timeout() {
+        // Setup: prepare and finish an enroll session, then advance the clock by the default
+        // timeout window.
+        let (simulated_clock, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let _ = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = service.finish_enroll_session(&sup, &enrollment_result, &nonce).unwrap();
+        simulated_clock.advance_time(lockout::DEFAULT_AUTH_TIMEOUT_WINDOW);
+
+        // Test: prepare_auth_session should fail.
+        let challenge = 0xc4a11e49e_i64;
+        let nonce = rng::generate_random_vec::<32>();
+        assert!(service.prepare_auth_session(&sup, challenge, &nonce).is_err());
+    }
+
+    #[test]
+    fn test_prepare_auth_session_lockout() {
+        // Setup: prepare and finish an enroll session, then fail 5 auth attempts in a raw.
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let _ = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = service.finish_enroll_session(&sup, &enrollment_result, &nonce).unwrap();
+        let challenge = 0xc4a11e49e_i64;
+        for _ in 0..5 {
+            let _ = service
+                .prepare_auth_session(&sup, challenge, &rng::generate_random_vec::<32>())
+                .unwrap();
+            let _ = service
+                .finish_auth_session(
+                    &sup,
+                    &AuthenticationResult { authenticated: false, mac: vec![] },
+                )
+                .unwrap();
+        }
+
+        // Test: prepare_auth_session should fail.
+        assert!(service
+            .prepare_auth_session(&sup, challenge, &rng::generate_random_vec::<32>())
+            .is_err());
+    }
+
+    #[test]
+    fn test_authentication_clear_attempt_counter() {
+        // Setup: prepare and finish an enroll session, then fail 4 auth attempts in a raw,
+        // and finally pass one auth attempt.
+        let (_, service, auth_token_key, sk) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let _ = service.prepare_enroll_session(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_vec::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = service.finish_enroll_session(&sup, &enrollment_result, &nonce).unwrap();
+        let challenge = 0xc4a11e49e_i64;
+        for _ in 0..4 {
+            let _ = service
+                .prepare_auth_session(&sup, challenge, &rng::generate_random_vec::<32>())
+                .unwrap();
+            let _ = service
+                .finish_auth_session(
+                    &sup,
+                    &AuthenticationResult { authenticated: false, mac: vec![] },
+                )
+                .unwrap();
+        }
+        let prepare_resp = service
+            .prepare_auth_session(&sup, challenge, &rng::generate_random_vec::<32>())
+            .unwrap();
+        let hmac = crypto::compute_hmac!(
+            &sk,
+            &TestBlob(&prepare_resp.nonce),
+            &TestBlob(&sup.userId.to_be_bytes()),
+            &TestBlob(b"fpmcuauth")
+        )
+        .unwrap();
+        let auth_result = AuthenticationResult::from(hmac);
+        let valid_hat = service.finish_auth_session(&sup, &auth_result).unwrap();
+        assert!(
+            crypto::compute_hmac!(&auth_token_key, &valid_hat).unwrap() == valid_hat.mac.as_slice()
+        );
+
+        // Test: another 4 failed auth attempts should be allowed.
+        for _ in 0..4 {
+            let _ = service
+                .prepare_auth_session(&sup, challenge, &rng::generate_random_vec::<32>())
+                .unwrap();
+            let _ = service
+                .finish_auth_session(
+                    &sup,
+                    &AuthenticationResult { authenticated: false, mac: vec![] },
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_get_lockout_status_default_to_permanent_lockout() {
+        let (_, service, _, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        assert!(matches!(
+            service.get_lockout_status(&sup).unwrap(),
+            LockoutStatus::PermanentLockout(_)
+        ));
+    }
+
+    #[test]
+    fn test_fingerprint_hat_reset_fails_without_rate_limiter_setup() {
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_err());
+    }
+
+    #[test]
+    fn test_reset_lockout_with_password_hat() {
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+        assert!(matches!(service.get_lockout_status(&sup).unwrap(), LockoutStatus::Available(_)));
+    }
+
+    #[test]
+    fn test_reset_lockout_with_stale_hat() {
+        let (clock, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        clock.advance_time(Duration::from_secs(61));
+        // Reject reset because hat is more than 1 minute old
+        assert!(service.reset_lockout(&sup, &hat).is_err());
+    }
+
+    #[test]
+    fn test_reset_lockout_with_fingerprint_hat() {
+        // Setup: reset the lockout status with a password HAT, then fail 4 auth attempts in a raw,
+        // and reset the lockout status with a fingerprint HAT.
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        service.reset_lockout(&sup, &hat).unwrap();
+        let challenge = 0xc4a11e49e_i64;
+        for _ in 0..4 {
+            let _ = service
+                .prepare_auth_session(&sup, challenge, &rng::generate_random_vec::<32>())
+                .unwrap();
+            let _ = service
+                .finish_auth_session(
+                    &sup,
+                    &AuthenticationResult { authenticated: false, mac: vec![] },
+                )
+                .unwrap();
+        }
+        let hat = UnsignedHat::new(
+            challenge,
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+
+        // Test: another 4 failed auth attempts should be allowed.
+        for _ in 0..4 {
+            let _ = service
+                .prepare_auth_session(&sup, challenge, &rng::generate_random_vec::<32>())
+                .unwrap();
+            let _ = service
+                .finish_auth_session(
+                    &sup,
+                    &AuthenticationResult { authenticated: false, mac: vec![] },
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn test_reset_timeout_with_password_hat() {
+        // Setup: reset the lockout status with a password HAT so a rate limiter is initialized.
+        let (clock, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+        assert!(matches!(service.get_lockout_status(&sup).unwrap(), LockoutStatus::Available(_)));
+        // Advance time to timeout the rate limiter.
+        clock.advance_time(lockout::DEFAULT_AUTH_TIMEOUT_WINDOW);
+        assert!(matches!(
+            service.get_lockout_status(&sup).unwrap(),
+            LockoutStatus::PermanentLockout(_)
+        ));
+
+        // Test: reset the lockout status again, with a password HAT just created.
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            clock.now().unwrap(),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+
+        // Verify: the lockout status is back to available.
+        assert!(matches!(service.get_lockout_status(&sup).unwrap(), LockoutStatus::Available(_)));
+    }
+
+    #[test]
+    fn test_reset_timeout_with_fingerprint_hat() {
+        // Setup: reset the lockout status with a password HAT so a rate limiter is initialized.
+        let (clock, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+        assert!(matches!(service.get_lockout_status(&sup).unwrap(), LockoutStatus::Available(_)));
+        // Advance time to timeout the rate limiter.
+        clock.advance_time(lockout::DEFAULT_AUTH_TIMEOUT_WINDOW);
+        assert!(matches!(
+            service.get_lockout_status(&sup).unwrap(),
+            LockoutStatus::PermanentLockout(_)
+        ));
+
+        // Test: reset the lockout status again, with a fingerprint HAT just created.
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            clock.now().unwrap(),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+
+        // Verify: the lockout status remains permanently locked out.
+        assert!(matches!(
+            service.get_lockout_status(&sup).unwrap(),
+            LockoutStatus::PermanentLockout(_)
+        ));
+    }
+
+    #[test]
+    fn test_reset_timeout_rejects_invalid_hat() {
+        let (_, service, _, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let fake_key = crypto::Key::read_from_bytes(&[0; 32]).unwrap();
+        let fake_hat = hat.sign(&fake_key).unwrap();
+        assert!(service.reset_lockout(&sup, &fake_hat).is_err());
+    }
+
+    #[test]
+    fn test_reset_timeout_rejects_reused_hat() {
+        // Setup: reset the lockout status with a password HAT so a rate limiter is initialized.
+        let (_, service, auth_token_key, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        assert!(service.reset_lockout(&sup, &hat).is_ok());
+        assert!(matches!(service.get_lockout_status(&sup).unwrap(), LockoutStatus::Available(_)));
+
+        // Test: expect failure to reset again with the same HAT.
+        assert!(service.reset_lockout(&sup, &hat).is_err());
+    }
+}
