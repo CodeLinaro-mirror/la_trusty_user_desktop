@@ -20,10 +20,15 @@
 
 use crate::{TpmvRequest, TpmvRequestBuild, NO_SESSION_TAG};
 use kmr_common::{km_err_new, Error, ErrorKind};
-use kmr_wire::*;
+use kmr_wire::{
+    keymint::{Certificate, KeyCreationResult, KeyMintHardwareInfo, SecurityLevel},
+    *,
+};
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, BE, I32, I64, LE, U16, U32,
 };
+
+pub mod key_param;
 
 /// This is a rewrite of the copy from kmr_common without alloc.
 macro_rules! km_err {
@@ -330,6 +335,130 @@ pub mod generate_ecdsa_p256_keypair {
     }
 }
 
+/// Vendor TPM command representing a strongbox generate key request.
+/// Input Buffer (`buf`):
+/// A serialized list of Key parameters(tags).
+/// - [ 4 bytes ] uint32_t tags_len_words: The size of the tag list that
+///   follows, in 32-bit words.
+/// - [ n bytes ] Serialized KeyMint tags. Each tag consists of a 32-bit tag
+///   word followed by an optional, 32-bit aligned payload.
+///
+/// Output Buffer (`buf`):
+/// A KeyCreationResult structure containing the key blob and an empty
+/// certificate chain.
+/// - [ 4 bytes ] uint32_t key_blob_total_words: Total size of the key blob
+///   and characteristics that follow, in 32-bit words.
+/// - [ n bytes ] Key blob, containing HW and SW enforced KeyCharacteristics.
+///   Note: that key blob include KeyCharacteristics as its part, but in AIDL
+///   KeyCharacteristics are returned separately as key blob format is opaque.
+pub mod generate_key {
+    use super::*;
+
+    /// This command has no inputs, so Request is an empty struct.
+    #[derive(Debug, Eq, IntoBytes, FromBytes, KnownLayout, Immutable, PartialEq, Unaligned)]
+    #[repr(C)]
+    pub struct Request {
+        /// The size of the tag list that follows, in 32-bit words.
+        pub tags_len_words: U32LE,
+        /// The trailing bytes
+        pub suffix: [u8],
+    }
+
+    impl TpmvRequestBuild for Request {
+        type BuildParams = GenerateKeyRequest;
+
+        type Err = Error;
+
+        fn expected_size(params: &Self::BuildParams) -> Result<u32, Self::Err> {
+            let static_size = size_of::<U32LE>();
+            let attestation_key_size =
+                params.attestation_key.as_ref().map_or(0, |a| a.key_blob.len());
+            static_size
+                .checked_add(key_param::expected_size(&params.key_params))
+                .ok_or(km_err!(EncodingError, ""))?
+                .checked_add(attestation_key_size)
+                .ok_or(km_err!(EncodingError, ""))?
+                .try_into()
+                .map_err(|_| km_err!(EncodingError, ""))
+        }
+
+        fn init(&mut self, params: Self::BuildParams) -> Result<(), Self::Err> {
+            self.tags_len_words = U32LE::new(
+                (key_param::expected_size(&params.key_params) / 4)
+                    .try_into()
+                    .map_err(|_| km_err!(EncodingError, ""))?,
+            );
+
+            let remainder = key_param::serialize_key_params(&mut self.suffix, &params.key_params);
+            if let Some(attestation_key) = params.attestation_key {
+                if remainder.len() != attestation_key.key_blob.len() {
+                    return Err(km_err!(EncodingError, ""));
+                }
+                remainder.copy_from_slice(&attestation_key.key_blob);
+            } else if !remainder.is_empty() {
+                return Err(km_err!(EncodingError, ""));
+            }
+
+            Ok(())
+        }
+    }
+
+    impl_tpmv_request!(GenerateKeyRequest);
+
+    /// Represents a response from a [`Request`]
+    #[derive(Debug, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, PartialEq, Unaligned)]
+    #[repr(C)]
+    pub struct Response {
+        /// The returned key.
+        pub suffix: [u8],
+    }
+
+    impl TryFrom<&mut Response> for kmr_wire::GenerateKeyResponse {
+        type Error = Error;
+
+        /// Convert a response into a kmr_wire::GenerateEcdsaP256KeyPairResponse.
+        fn try_from(response: &mut Response) -> Result<kmr_wire::GenerateKeyResponse, Error> {
+            let view = BufferedResponse::try_from(response)?;
+            Ok(kmr_wire::GenerateKeyResponse {
+                ret: KeyCreationResult {
+                    key_blob: view.key_blob.to_vec(),
+                    key_characteristics: Vec::new(),
+                    certificate_chain: if view.cert_chain.is_empty() {
+                        Vec::new()
+                    } else {
+                        vec![Certificate { encoded_certificate: view.cert_chain.to_vec() }]
+                    },
+                },
+            })
+        }
+    }
+
+    /// A struct of references to the various fields in a Response.
+    pub struct BufferedResponse<'a> {
+        /// The generated key.
+        pub key_blob: &'a mut [u8],
+        /// The certificate chain.
+        pub cert_chain: &'a mut [u8],
+    }
+
+    impl<'a> TryFrom<&'a mut Response> for BufferedResponse<'a> {
+        type Error = Error;
+        fn try_from(response: &'a mut Response) -> Result<BufferedResponse<'a>, Self::Error> {
+            // Peek into key blob to get size that follows in words.
+            let key_blob_words = U32LE::ref_from_prefix(&response.suffix[0..size_of::<u32>()])
+                .map_err(|_| km_err!(EncodingError, "word length"))?
+                .0
+                .get() as usize;
+            let (key_blob, cert_chain) = response
+                .suffix
+                .split_at_mut_checked((key_blob_words + 1) * 4)
+                .ok_or(km_err!(EncodingError, "split response"))?;
+
+            Ok(BufferedResponse { key_blob, cert_chain })
+        }
+    }
+}
+
 /// Vendor TPM command representing a strongbox get dice chain request.
 pub mod get_dice_chain {
     use super::*;
@@ -360,20 +489,34 @@ pub mod get_hardware_info {
     use super::*;
 
     /// This command has no inputs, so Request is an empty struct.
-    #[derive(Debug, Eq, IntoBytes, Immutable, PartialEq, Unaligned)]
+    #[derive(Debug, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, PartialEq, Unaligned)]
     #[repr(C)]
     pub struct Request;
 
     impl_tpmv_request!(GetHardwareInfoRequest);
 
+    impl TpmvRequestBuild for Request {
+        type BuildParams = kmr_wire::GetHardwareInfoRequest;
+
+        type Err = Error;
+
+        fn expected_size(_params: &Self::BuildParams) -> Result<u32, Self::Err> {
+            Ok(0u32)
+        }
+
+        fn init(&mut self, _params: Self::BuildParams) -> Result<(), Self::Err> {
+            Ok(())
+        }
+    }
+
     /// Represents a response from a [`Request`]
-    #[derive(Debug, Eq, FromBytes, Immutable, KnownLayout, PartialEq, Unaligned)]
+    #[derive(Debug, Eq, FromBytes, IntoBytes, Immutable, KnownLayout, PartialEq, Unaligned)]
     #[repr(C)]
     pub struct Response {
         /// Stronbox version
         pub version: I32<BE>,
         /// Keymint security level (KM_SECURITY_STRONGBOX = 2)
-        pub security_level: U32<BE>,
+        pub security_level: I32<BE>,
         /// Keymint name length (4)
         pub keymint_name_len: U32<BE>,
         /// Keymint name (CR50)
@@ -384,15 +527,37 @@ pub mod get_hardware_info {
         pub keymint_author: [u8; 8],
         /// Timestamp token required (false)
         pub timestamp_token_required: U32<BE>,
-        /// TODO: remove when firmware removes the extra bytes
-        pub unused: [u8; 7],
+    }
+
+    impl<'a> TryFrom<&'a mut Response> for GetHardwareInfoResponse {
+        type Error = Error;
+
+        fn try_from(resp: &'a mut Response) -> Result<Self, Self::Error> {
+            let name_len = resp.keymint_name_len.get() as usize;
+            let author_len = resp.keymint_author_len.get() as usize;
+            Ok(GetHardwareInfoResponse {
+                ret: KeyMintHardwareInfo {
+                    version_number: resp.version.get(),
+                    security_level: SecurityLevel::try_from(resp.security_level.get())
+                        .map_err(|_| km_err!(EncodingError, "security_level"))?,
+                    key_mint_name: String::from_utf8(resp.keymint_name[..name_len].to_vec())
+                        .map_err(|_| km_err!(EncodingError, "keymint_name"))?,
+                    key_mint_author_name: String::from_utf8(
+                        resp.keymint_author[..author_len].to_vec(),
+                    )
+                    .map_err(|_| km_err!(EncodingError, "keymint_author"))?,
+
+                    timestamp_token_required: resp.timestamp_token_required.get() != 0,
+                },
+            })
+        }
     }
 }
 
 /// Key purpose enum used in keymint operations.
 #[derive(Debug, Eq, IntoBytes, FromBytes, Immutable, KnownLayout, PartialEq, Unaligned)]
 #[repr(C)]
-pub struct KeyPurpose(I32<BE>);
+pub struct KeyPurpose(I32<LE>);
 
 impl KeyPurpose {
     /// Encrypt with the key.
@@ -444,8 +609,7 @@ pub mod begin {
     pub struct Request {
         /// The purpose of the operation (e.g., SIGN).
         pub purpose: KeyPurpose,
-        /// The size of the key blob that follows in 32-bit words.
-        pub key_blob_words: U32LE,
+        /// The size of the key blob that follows in 32-bit words (included in the key blob).
         /// Trailing bytes
         ///   pub key_blob: [u8; N],
         ///   pub additional_parameters_words: U32LE,
@@ -461,26 +625,28 @@ pub mod begin {
         type Err = Error;
 
         fn expected_size(params: &Self::BuildParams) -> Result<u32, Self::Err> {
-            let static_size = size_of::<KeyPurpose>() + 2 * size_of::<U32LE>();
-            if !params.params.is_empty() {
-                // Key parameters aren't implemented yet.
-                return Err(km_err!(Unimplemented, ""));
-            }
+            let static_size = size_of::<KeyPurpose>() + size_of::<U32LE>();
             static_size
                 .checked_add(params.key_blob.len())
+                .ok_or(km_err!(EncodingError, ""))?
+                .checked_add(key_param::expected_size(&params.params))
                 .ok_or(km_err!(EncodingError, ""))?
                 .try_into()
                 .map_err(|_| km_err!(EncodingError, ""))
         }
 
         fn init(&mut self, params: Self::BuildParams) -> Result<(), Self::Err> {
-            self.key_blob_words = U32LE::new(
-                (params.key_blob.len() / 4).try_into().map_err(|_| km_err!(InvalidKeyBlob, ""))?,
-            );
-
-            let view = BufferedRequest::new(self, params.key_blob.len(), 0usize)?;
+            let additional_parameters_bytes = key_param::expected_size(&params.params);
+            self.purpose = params.purpose.into();
+            let view =
+                BufferedRequest::new(self, params.key_blob.len(), additional_parameters_bytes)?;
             view.key_blob.copy_from_slice(&params.key_blob);
-            *view.additional_parameters_words = U32LE::new(0);
+            *view.additional_parameters_words = U32LE::new(
+                (additional_parameters_bytes / 4)
+                    .try_into()
+                    .map_err(|_| km_err!(EncodingError, ""))?,
+            );
+            let _ = key_param::serialize_key_params(view.additional_parameters, &params.params);
             Ok(())
         }
     }
@@ -489,8 +655,6 @@ pub mod begin {
     pub struct BufferedRequest<'a> {
         /// The purpose of the operation (e.g., SIGN).
         pub purpose: &'a mut KeyPurpose,
-        /// The size of the key blob that follows in 32-bit words.
-        pub key_blob_words: &'a mut U32LE,
         /// The key blob generated by `generateKey`.
         pub key_blob: &'a mut [u8],
         /// The size of the additional parameters list that follows, in 32-bit words.
@@ -517,7 +681,6 @@ pub mod begin {
 
             Ok(BufferedRequest {
                 purpose: &mut request.purpose,
-                key_blob_words: &mut request.key_blob_words,
                 key_blob,
                 additional_parameters_words,
                 additional_parameters,
@@ -528,9 +691,13 @@ pub mod begin {
     impl<'a> TryFrom<&'a mut Request> for BufferedRequest<'a> {
         type Error = Error;
         fn try_from(request: &'a mut Request) -> Result<BufferedRequest<'a>, Error> {
+            let key_blob_words = U32LE::ref_from_prefix(&request.suffix[0..size_of::<u32>()])
+                .map_err(|_| km_err!(EncodingError, "word length"))?
+                .0
+                .get() as usize;
             let (key_blob, suffix) = request
                 .suffix
-                .split_at_mut_checked(request.key_blob_words.get() as usize * size_of::<U32LE>())
+                .split_at_mut_checked(key_blob_words * size_of::<U32LE>())
                 .ok_or(km_err!(EncodingError, ""))?;
             let (additional_parameters, additional_parameters_words) = get_u32le(suffix)?;
             if additional_parameters_words.get() as usize * size_of::<U32LE>()
@@ -541,7 +708,6 @@ pub mod begin {
 
             Ok(BufferedRequest {
                 purpose: &mut request.purpose,
-                key_blob_words: &mut request.key_blob_words,
                 key_blob,
                 additional_parameters_words,
                 additional_parameters,
@@ -661,6 +827,8 @@ pub mod update {
         }
 
         fn init(&mut self, params: Self::BuildParams) -> Result<(), Self::Err> {
+            self.operation_id =
+                U32LE::new(params.op_handle.try_into().map_err(|_| km_err!(EncodingError, ""))?);
             self.update_size_bytes =
                 U32LE::new(params.input.len().try_into().map_err(|_| km_err!(InvalidKeyBlob, ""))?);
             self.input_data.copy_from_slice(&params.input);
@@ -744,6 +912,8 @@ pub mod finish {
         }
 
         fn init(&mut self, params: Self::BuildParams) -> Result<(), Self::Err> {
+            self.operation_id =
+                U32LE::new(params.op_handle.try_into().map_err(|_| km_err!(EncodingError, ""))?);
             self.update_size_bytes = U32LE::new(
                 self.input_data.len().try_into().map_err(|_| km_err!(InvalidKeyBlob, ""))?,
             );

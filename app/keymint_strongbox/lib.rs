@@ -56,7 +56,8 @@ macro_rules! km_from_tpm {
 #[cfg(fake_strongbox)]
 mod fake_sb;
 
-mod operations;
+mod device;
+mod operation;
 mod rkp;
 mod strongbox;
 use strongbox::StrongBox;
@@ -132,8 +133,8 @@ service_dispatcher! {
 }
 
 /// Main loop handler for the KeyMint TA.
-pub fn handle_port_connections(_hw_info: HardwareInfo, _rpc_info: RpcInfo) -> Result<(), Error> {
-    let sb_ta = Rc::new(RefCell::new(StrongBox::default()));
+pub fn handle_port_connections(hw_info: HardwareInfo, rpc_info: RpcInfo) -> Result<(), Error> {
+    let sb_ta = Rc::new(RefCell::new(StrongBox::new(hw_info, rpc_info)?));
     let ns_service = KMService::new(sb_ta);
 
     let mut dispatcher = KMServiceDispatcher::<1>::new()
@@ -298,9 +299,28 @@ mod tests {
     test::init!();
 
     #[test]
-    fn get_hardware_info() {
+    fn device_get_hardware_info() {
         let tpm = GscServiceClient::default().0;
-        assert_matches!(rkp::get_hardware_info(&tpm), Ok(_));
+        assert_matches!(device::get_hardware_info(GetHardwareInfoRequest {}, &tpm), Ok(_));
+    }
+
+    #[test]
+    fn generate_key() {
+        let key_params = vec![
+            KeyParam::Algorithm(Algorithm::Ec),
+            KeyParam::KeySize(KeySizeInBits(256)),
+            KeyParam::Purpose(KeyPurpose::Sign),
+            KeyParam::Digest(Digest::Sha256),
+            KeyParam::AllowWhileOnBody,
+            KeyParam::UserId(0xF00),
+            KeyParam::ApplicationId(vec![0xAA, 0xBB, 0xCC, 0xDD]),
+            KeyParam::ApplicationData(vec![0x11, 0x22, 0x33, 0x44]),
+        ];
+        let tpm = GscServiceClient::default().0;
+        assert_matches!(
+            device::generate_key(GenerateKeyRequest { key_params, attestation_key: None }, &tpm),
+            Ok(_)
+        );
     }
 
     #[test]
@@ -325,7 +345,7 @@ mod tests {
     fn operation() {
         let tpm = GscServiceClient::default().0;
         assert_matches!(
-            operations::device_begin(
+            device::begin(
                 BeginRequest {
                     purpose: KeyPurpose::Sign,
                     key_blob: vec![0u8; 256usize],
