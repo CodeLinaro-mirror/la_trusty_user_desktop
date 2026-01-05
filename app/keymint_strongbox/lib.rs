@@ -18,6 +18,8 @@
 //! Trusty application.
 
 use alloc::{rc::Rc, vec::Vec};
+use android_system_desktop_security_gsc::aidl::android::system::desktop::security::gsc::IGsc::IGsc;
+use binder::Strong;
 use core::{cell::RefCell, fmt};
 use kmr_common::{km_err, Error, ErrorKind, ErrorLocation};
 use kmr_ta::{HardwareInfo, RpcInfo, RpcInfoV3};
@@ -26,11 +28,36 @@ use tipc::{
     service_dispatcher, ConnectResult, Deserialize, Handle, Manager, MessageResult, PortCfg,
     Serialize, Serializer, Service, TipcError, Uuid,
 };
+use tpm_commands::{
+    TpmRequestBuildError, TpmRequestMessage, TpmResponseMessage, TpmvRequest, TpmvRequestBuild,
+};
 use trusty_std::alloc::TryAllocFrom;
+use zerocopy::{FromBytes, IntoBytes, KnownLayout, Unaligned};
+
+macro_rules! km_from_tpm {
+    { $ret:expr} => {{
+        let ret = $ret;
+        ret.map_err(|err| {
+            match err {
+                TpmRequestBuildError::Alloc => {
+                    km_err!(MemoryAllocationFailed, "")
+                },
+                TpmRequestBuildError::Size => {
+                    km_err!(EncodingError, "")
+                },
+                TpmRequestBuildError::Internal(err) => {
+                    err
+                },
+            }
+        })
+    }}
+}
 
 #[cfg(fake_strongbox)]
 mod fake_sb;
 
+mod device;
+mod operation;
 mod rkp;
 mod strongbox;
 use strongbox::StrongBox;
@@ -55,7 +82,7 @@ fn log_formatter(record: &log::Record) -> String {
     // line number should be present, so keeping it simple by just returning a 0.
     let line = record.line().unwrap_or(0);
     let file = record.file().unwrap_or("unknown file");
-    format!("{}: {}:{} {}\n", record.level(), file, line, record.args())
+    format!("strongbox: {}: {}:{} {}\n", record.level(), file, line, record.args())
 }
 
 pub fn start() {
@@ -106,11 +133,11 @@ service_dispatcher! {
 }
 
 /// Main loop handler for the KeyMint TA.
-pub fn handle_port_connections(_hw_info: HardwareInfo, _rpc_info: RpcInfo) -> Result<(), Error> {
-    let sb_ta = Rc::new(RefCell::new(StrongBox::default()));
+pub fn handle_port_connections(hw_info: HardwareInfo, rpc_info: RpcInfo) -> Result<(), Error> {
+    let sb_ta = Rc::new(RefCell::new(StrongBox::new(hw_info, rpc_info)?));
     let ns_service = KMService::new(sb_ta);
 
-    let mut dispatcher = KMServiceDispatcher::<3>::new()
+    let mut dispatcher = KMServiceDispatcher::<1>::new()
         .map_err(|e| km_err!(UnknownError, "could not create multi-service dispatcher: {:?}", e))?;
     let cfg = PortCfg::new(KM_NS_TIPC_SRV_PORT)
         .map_err(|e| {
@@ -221,27 +248,113 @@ impl<'s> Serialize<'s> for KMMessage {
     }
 }
 
+fn do_rpc<
+    GRQ: TpmvRequestBuild<BuildParams = ARQ, Err = Error> + TpmvRequest<TpmvResponse = GRSP> + ?Sized,
+    GRSP: FromBytes + IntoBytes + KnownLayout + Unaligned + ?Sized,
+    ARQ,
+    ARSP: for<'a> TryFrom<&'a mut GRSP, Error = Error>,
+>(
+    request: ARQ,
+    client: &Strong<dyn IGsc>,
+) -> Result<ARSP, Error> {
+    let mut req_buffer = Vec::<u8>::new();
+    let req = km_from_tpm!(TpmRequestMessage::<GRQ>::new_in_vec(&mut req_buffer, request))?;
+
+    let mut resp_buffer = client
+        .transmit(req.as_bytes())
+        .map_err(|_| km_err!(SecureHwCommunicationFailed, "transmit"))?;
+    let rsp = TpmResponseMessage::<[u8]>::mut_from_bytes(&mut resp_buffer)
+        .map_err(|_| km_err!(EncodingError, "parsing tpm response"))?;
+    if rsp.header.error_code == 0 {
+        let ret = GRSP::mut_from_bytes(&mut rsp.response)
+            .map_err(|_| km_err!(EncodingError, "parsing keymint response"))?;
+        ret.try_into()
+    } else {
+        Err(km_err!(SecureHwCommunicationFailed, "0x{:X}", rsp.header.error_code))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use gsc_svc_client::GscServiceClient;
+    use kmr_wire::keymint::*;
+    use kmr_wire::*;
+
+    /// TODO drop this when it is stabilized in std.
+    macro_rules! assert_matches {
+        ($first:expr, $($second:pat_param)|+ $(if $third:expr)?) => {
+            let a = $first;
+            if !matches!(&a, $($second)|+ $(if $third)?) {
+                panic!(
+                    "'{}' does not match '{}'; Got '{:?}'",
+                    stringify!($first),
+                    stringify!($($second)|+ $(if $third)?),
+                    a
+                );
+            }
+        };
+    }
+
     test::init!();
 
     #[test]
-    fn get_hardware_info() {
+    fn device_get_hardware_info() {
         let tpm = GscServiceClient::default().0;
-        rkp::get_hardware_info(&tpm).unwrap();
+        assert_matches!(device::get_hardware_info(GetHardwareInfoRequest {}, &tpm), Ok(_));
     }
 
     #[test]
     fn generate_key() {
+        let key_params = vec![
+            KeyParam::Algorithm(Algorithm::Ec),
+            KeyParam::KeySize(KeySizeInBits(256)),
+            KeyParam::Purpose(KeyPurpose::Sign),
+            KeyParam::Digest(Digest::Sha256),
+            KeyParam::AllowWhileOnBody,
+            KeyParam::UserId(0xF00),
+            KeyParam::ApplicationId(vec![0xAA, 0xBB, 0xCC, 0xDD]),
+            KeyParam::ApplicationData(vec![0x11, 0x22, 0x33, 0x44]),
+        ];
         let tpm = GscServiceClient::default().0;
-        rkp::generate_ecdsa_p256_keypair(&tpm).unwrap();
+        assert_matches!(
+            device::generate_key(GenerateKeyRequest { key_params, attestation_key: None }, &tpm),
+            Ok(_)
+        );
+    }
+
+    #[test]
+    fn generate_keypair() {
+        let tpm = GscServiceClient::default().0;
+        assert_matches!(
+            rkp::generate_ecdsa_p256_keypair(
+                GenerateEcdsaP256KeyPairRequest { test_mode: true },
+                &tpm
+            ),
+            Ok(_)
+        );
     }
 
     #[test]
     fn get_dice_chain() {
         let tpm = GscServiceClient::default().0;
-        rkp::_get_dice_chain(&tpm).unwrap();
+        assert_matches!(rkp::_get_dice_chain(&tpm), Ok(_));
+    }
+
+    #[test]
+    fn operation() {
+        let tpm = GscServiceClient::default().0;
+        assert_matches!(
+            device::begin(
+                BeginRequest {
+                    purpose: KeyPurpose::Sign,
+                    key_blob: vec![0u8; 256usize],
+                    params: Vec::new(),
+                    auth_token: None,
+                },
+                &tpm,
+            ),
+            Ok(_)
+        );
     }
 }
