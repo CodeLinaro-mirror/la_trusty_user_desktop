@@ -24,6 +24,8 @@ use kmr_wire::{
     keymint::{Certificate, KeyCreationResult, KeyMintHardwareInfo, SecurityLevel},
     *,
 };
+use openssl::bn::BigNum;
+use openssl::ecdsa::EcdsaSig;
 use zerocopy::{
     FromBytes, Immutable, IntoBytes, KnownLayout, Unaligned, BE, I32, I64, LE, U16, U32,
 };
@@ -82,14 +84,20 @@ fn copy_u32le_prefixed_slice<'a>(
     word_padding: bool,
 ) -> Result<&'a mut [u8], Error> {
     dest = copy_u32le(dest, data.len())?;
-    let (dest, suffix) = dest
-        .split_at_mut_checked(if word_padding {
-            byte_len_with_word_padding(data.len())
-        } else {
-            data.len()
-        })
-        .ok_or(km_err!(EncodingError, ""))?;
-    dest[0..data.len()].copy_from_slice(data);
+    let dest_len = if word_padding { byte_len_with_word_padding(data.len()) } else { data.len() };
+    let (dest, suffix) = dest.split_at_mut_checked(dest_len).ok_or(km_err!(EncodingError, ""))?;
+    if dest.len() != dest_len || dest_len < data.len() {
+        return Err(km_err!(
+            EncodingError,
+            format!(
+                "copy_u32le_prefixed_slice, dest {}, needed {}, data {}",
+                dest.len(),
+                dest_len,
+                data.len()
+            )
+        ));
+    }
+    dest[..data.len()].copy_from_slice(data);
     Ok(suffix)
 }
 
@@ -476,12 +484,20 @@ pub mod generate_key {
                 .map_err(|_| km_err!(EncodingError, "word length"))?
                 .0
                 .get() as usize;
-            let (key_blob, cert_chain) = response
+            let (key_blob, suffix) = response
                 .suffix
                 .split_at_mut_checked((key_blob_words + 1) * 4)
                 .ok_or(km_err!(EncodingError, "split response"))?;
-
-            Ok(BufferedResponse { key_blob, cert_chain })
+            let (cert_chain_bytes, suffix) =
+                suffix.split_at_mut_checked(4).ok_or(km_err!(EncodingError, "split response"))?;
+            let cert_chain_bytes = U32LE::ref_from_prefix(cert_chain_bytes)
+                .map_err(|_| km_err!(EncodingError, "cert length"))?
+                .0
+                .get() as usize;
+            if suffix.len() < cert_chain_bytes {
+                return Err(km_err!(EncodingError, "cert underflow"));
+            }
+            Ok(BufferedResponse { key_blob, cert_chain: &mut suffix[0..cert_chain_bytes] })
         }
     }
 }
@@ -840,6 +856,7 @@ pub mod update {
 
         fn expected_size(params: &Self::BuildParams) -> Result<u32, Self::Err> {
             let static_size = 2 * size_of::<U32LE>();
+            let input_len = params.input.len().next_multiple_of(4);
             if params.auth_token.is_some() {
                 km_err!(Unimplemented, "UpdateRequest::auth_token");
             }
@@ -847,7 +864,7 @@ pub mod update {
                 km_err!(Unimplemented, "UpdateRequest::timestamp_token");
             }
             static_size
-                .checked_add(params.input.len())
+                .checked_add(input_len)
                 .ok_or(km_err!(EncodingError, ""))?
                 .try_into()
                 .map_err(|_| km_err!(EncodingError, ""))
@@ -858,7 +875,8 @@ pub mod update {
                 U32LE::new(params.op_handle.try_into().map_err(|_| km_err!(EncodingError, ""))?);
             self.update_size_bytes =
                 U32LE::new(params.input.len().try_into().map_err(|_| km_err!(InvalidKeyBlob, ""))?);
-            self.input_data.copy_from_slice(&params.input);
+            self.input_data[..params.input.len()].copy_from_slice(&params.input);
+            self.input_data[params.input.len()..].fill(0);
             Ok(())
         }
     }
@@ -916,7 +934,7 @@ pub mod finish {
         fn expected_size(params: &Self::BuildParams) -> Result<u32, Self::Err> {
             let static_size = 2 * size_of::<U32LE>();
             let input_len = match params.input.as_ref() {
-                Some(input) => input.len(),
+                Some(input) => input.len().next_multiple_of(4),
                 None => 0,
             };
             if params.signature.is_some() {
@@ -941,11 +959,13 @@ pub mod finish {
         fn init(&mut self, params: Self::BuildParams) -> Result<(), Self::Err> {
             self.operation_id =
                 U32LE::new(params.op_handle.try_into().map_err(|_| km_err!(EncodingError, ""))?);
-            self.update_size_bytes = U32LE::new(
-                self.input_data.len().try_into().map_err(|_| km_err!(InvalidKeyBlob, ""))?,
-            );
             if let Some(input) = params.input.as_ref() {
-                self.input_data.copy_from_slice(input);
+                self.input_data[..input.len()].copy_from_slice(input);
+                self.input_data[input.len()..].fill(0);
+                self.update_size_bytes =
+                    U32LE::new(input.len().try_into().map_err(|_| km_err!(InvalidKeyBlob, ""))?);
+            } else {
+                self.update_size_bytes = U32LE::ZERO;
             }
             Ok(())
         }
@@ -964,7 +984,18 @@ pub mod finish {
 
         /// Convert a response into a kmr_wire::FinishResponse.
         fn try_from(response: &mut Response) -> Result<kmr_wire::FinishResponse, Error> {
-            Ok(kmr_wire::FinishResponse { ret: response.ret.to_vec() })
+            if response.ret.len() != 64 {
+                return Err(km_err!(EncodingError, "unexpected signature size"));
+            }
+            let r = BigNum::from_slice(&response.ret[0..32])
+                .map_err(|_| km_err!(EncodingError, "bignum"))?;
+            let s = BigNum::from_slice(&response.ret[32..])
+                .map_err(|_| km_err!(EncodingError, "bignum"))?;
+            let ret = EcdsaSig::from_private_components(r, s)
+                .map_err(|_| km_err!(EncodingError, "from components"))?
+                .to_der()
+                .map_err(|_| km_err!(EncodingError, "to der"))?;
+            Ok(kmr_wire::FinishResponse { ret })
         }
     }
 }
