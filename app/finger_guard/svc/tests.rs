@@ -63,17 +63,18 @@ fn everything_with_a_shared_session() {
         PointConversionForm::UNCOMPRESSED,
         &mut ctx
     ));
+    let client_public_key_bytes: [u8; 65] = assert_ok!(client_public_key_bytes.try_into());
 
     // ECDH with the server. If the service has already done a handshake then it's not
     // possible to run this test, skip it and move on.
     let service = assert_ok!(finger_guard_api::connect_finger_guard());
-    let handshake = match service.init(client_public_key_bytes.as_slice()) {
+    let handshake = match service.init(&client_public_key_bytes) {
         Err(status) if status.transaction_error() == binder::StatusCode::ALREADY_EXISTS => {
             skip!("service already bound to a controller")
         }
         result => assert_ok!(result),
     };
-    let server_public_key = crypto::P256Point::import(&handshake.serverPublicKey).unwrap();
+    let server_public_key = crypto::P256Point::from(&handshake.serverPublicKey);
 
     // Derive PK from the client side.
     let pk = assert_ok!(crypto::perform_ecdh(client_private_key, &server_public_key));
@@ -83,10 +84,10 @@ fn everything_with_a_shared_session() {
     assert!(hmac == handshake.pkMac.as_slice());
 
     // Generate the client nonce.
-    let client_nonce = rng::generate_random_vec::<32>();
+    let client_nonce = rng::generate_random_buffer::<32>();
 
     // Start a new session with the server.
-    let session_response = assert_ok!(service.createClientSession(client_nonce.as_slice()));
+    let session_response = assert_ok!(service.createClientSession(&client_nonce));
     let session = session_response.clientSession.unwrap();
     let sk = assert_ok!(crypto::compute_hmac!(
         &pk,
@@ -97,9 +98,11 @@ fn everything_with_a_shared_session() {
     // Decrypt the wrapped tpm seed.
     let iv = assert_ok!(crypto::Iv::read_from_bytes(session_response.iv.as_slice()));
     let tag = assert_ok!(crypto::Aes256Tag::read_from_bytes(session_response.tag.as_slice()));
-    let encrypted_tpm_seed = session_response.wrappedTpmSeed;
+    let encrypted_tpm_seed = assert_ok!(crypto::WrappedSecret::read_from_bytes(
+        session_response.wrappedTpmSeed.as_slice()
+    ));
     let aad = b"tpm_seed";
-    assert_ok!(crypto::decrypt_aes256_gcm(&sk, &iv, aad, encrypted_tpm_seed.as_slice(), &tag,));
+    assert_ok!(crypto::decrypt_aes256_gcm(&sk, &iv, aad, &encrypted_tpm_seed, &tag,));
 
     // Convert the HMAC into a key.
     let sk = crypto::Key::from(sk);
@@ -119,17 +122,17 @@ fn everything_with_a_shared_session() {
         Instant::from_nanos(0),
     );
     let hat = assert_ok!(hat.sign(&auth_token_key));
-    let nonce = rng::generate_random_vec::<32>();
+    let nonce = rng::generate_random_buffer::<32>();
     let prepare_resp = assert_ok!(session.prepareEnrollSession(&sup, &hat, &nonce));
     let hmac = assert_ok!(crypto::compute_hmac!(
         &sk,
         &TestBlob(&nonce),
-        &TestBlob(&user_id.to_be_bytes()),
+        &TestBlob(&user_id.to_le_bytes()),
         &TestBlob(b"finger_guardenroll")
     ));
     assert!(hmac == prepare_resp.mac.as_slice());
     let old_auth_id = assert_ok!(service.getAuthenticatorId(&sup));
-    let nonce = rng::generate_random_vec::<32>();
+    let nonce = rng::generate_random_buffer::<32>();
     let enrollment_result = EnrollmentResult { enrolled: true };
     let finish_resp = assert_ok!(session.finishEnrollSession(&sup, &enrollment_result, &nonce));
     // Ensure the authenticator id updates after enrollment.
@@ -138,7 +141,7 @@ fn everything_with_a_shared_session() {
     let hmac = assert_ok!(crypto::compute_hmac!(
         &sk,
         &TestBlob(&nonce),
-        &TestBlob(&user_id.to_be_bytes()),
+        &TestBlob(&user_id.to_le_bytes()),
         &TestBlob(b"finger_guardenroll_finish")
     ));
     assert!(hmac == finish_resp.mac.as_slice());
@@ -151,7 +154,7 @@ fn everything_with_a_shared_session() {
         Instant::from_nanos(0),
     );
     let hat = assert_ok!(hat.sign(&auth_token_key));
-    let nonce = rng::generate_random_vec::<32>();
+    let nonce = rng::generate_random_buffer::<32>();
     let _ = assert_ok!(session.prepareEnrollSession(&sup, &hat, &nonce));
     let cancel_result = EnrollmentResult { enrolled: false };
     let _ = assert_ok!(session.finishEnrollSession(&sup, &cancel_result, &nonce));
@@ -159,12 +162,12 @@ fn everything_with_a_shared_session() {
 
     // ---- Start Authentication Test ----
     let challenge = 0xc4a11e49e_i64;
-    let nonce = rng::generate_random_vec::<32>();
+    let nonce = rng::generate_random_buffer::<32>();
     let prepare_resp = assert_ok!(session.prepareAuthSession(&sup, challenge, &nonce));
     let hmac = assert_ok!(crypto::compute_hmac!(
         &sk,
         &TestBlob(&nonce),
-        &TestBlob(&user_id.to_be_bytes()),
+        &TestBlob(&user_id.to_le_bytes()),
         &TestBlob(b"finger_guardauth")
     ));
     assert!(hmac == prepare_resp.mac.as_slice());
@@ -172,7 +175,7 @@ fn everything_with_a_shared_session() {
     let hmac = assert_ok!(crypto::compute_hmac!(
         &sk,
         &TestBlob(&prepare_resp.nonce),
-        &TestBlob(&user_id.to_be_bytes()),
+        &TestBlob(&user_id.to_le_bytes()),
         &TestBlob(b"fpmcuauth")
     ));
     let auth_result = AuthenticationResult::from(hmac);
