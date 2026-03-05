@@ -15,6 +15,11 @@ aidl_interface {
         },
         ndk: {
             enabled: true,
+            min_sdk_version: "34",
+            apex_available: [
+                "//apex_available:platform",
+                "com.google.android.widevine",
+            ],
         },
     },
     versions_with_info: [
