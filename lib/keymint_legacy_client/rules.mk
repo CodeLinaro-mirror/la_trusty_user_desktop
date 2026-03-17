@@ -28,6 +28,7 @@ MODULE_LIBRARY_DEPS += \
 	$(call FIND_CRATE,libc) \
 	$(call FIND_CRATE,log) \
 	$(call FIND_CRATE,thiserror) \
+	$(DESKTOP_TRUSTY_BUILD_PARAMS_RS) \
 	trusty/user/base/lib/keymint-rust/common \
 	trusty/user/base/lib/keymint-rust/ta \
 	trusty/user/base/lib/keymint-rust/wire \

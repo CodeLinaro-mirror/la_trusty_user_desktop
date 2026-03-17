@@ -21,6 +21,9 @@ use kmr_ta::{HardwareInfo, KeyMintTa, RpcInfo};
 use kmr_wire::keymint::Digest;
 use service_manager::wait_for_interface;
 
+pub mod dice_attestation;
+pub mod hat_seed_provisioning_service;
+
 const BP_SERVICE_PORT: &str = "com.android.trusty.rust.BootParamsService.V1";
 
 /// Device HMAC implementation that holds the HMAC key in memory.

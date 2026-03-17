@@ -212,16 +212,7 @@ where
     pub fn get_uds_certs(&mut self) -> Result<Vec<Vec<u8>>, KeyMintClientError> {
         const CODE: u32 = TrustyKeymasterSecureOperation::GetUdsCerts as u32;
         let rsp: GetUdsCertsResponse = self.0.transaction(CODE, GetUdsCertsRequest {})?;
-        let mut map: HashMap<String, Vec<Vec<u8>>> =
-            kmr_wire::cbor::from_reader(rsp.uds_certs.as_slice())
-                .map_err(|e| KeyMintClientError::Cbor(format!("{e}")))?;
-        #[cfg(target_os = "trusty")]
-        let signer_name = desktop_keymint::uds_signer_name();
-        #[cfg(not(target_os = "trusty"))]
-        let signer_name = "ChromeOS PCA v1";
-        let certs = map.remove(signer_name).ok_or(KeyMintClientError::MissingUdsCertsKey)?;
-
-        Ok(certs)
+        parse_uds_certs(rsp.uds_certs.as_slice())
     }
 
     /// Set the attestation IDs stored in KeyMint secure storage.
@@ -233,6 +224,19 @@ where
         let _: SetAttestationIdsResponse = self.0.transaction(CODE, ids)?;
         Ok(())
     }
+}
+
+/// Parse the UDS certificate chain from CBOR.
+pub fn parse_uds_certs(uds_certs_cbor: &[u8]) -> Result<Vec<Vec<u8>>, KeyMintClientError> {
+    let mut map: HashMap<String, Vec<Vec<u8>>> = kmr_wire::cbor::from_reader(uds_certs_cbor)
+        .map_err(|e| KeyMintClientError::Cbor(format!("{e}")))?;
+    #[cfg(target_os = "trusty")]
+    let signer_name = desktop_keymint::uds_signer_name();
+    #[cfg(not(target_os = "trusty"))]
+    let signer_name = "ChromeOS PCA v1";
+    let certs = map.remove(signer_name).ok_or(KeyMintClientError::MissingUdsCertsKey)?;
+
+    Ok(certs)
 }
 
 /// Helper function useful for debugging in Trusty
