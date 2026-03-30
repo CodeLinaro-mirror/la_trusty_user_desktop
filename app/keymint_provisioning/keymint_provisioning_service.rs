@@ -220,6 +220,14 @@ impl IKeyMintProvisioning for KeyMintProvisioningService {
             )
         })?;
 
+        let product_data_info = identity_data.get_product_data_info();
+        if product_data_info.has_android_product_data_retrieval_error() {
+            log::error!(
+                "appendProductIdentityCertificate: data retriaval error: {:?}",
+                product_data_info.get_android_product_data_retrieval_error()
+            );
+        }
+
         let product_data = identity_data.get_product_data_info().get_product_data();
         let serial_number_info = identity_data.get_serial_number_info();
         let device = check_non_empty(product_data.get_device().as_bytes().to_vec(), "device")?;
@@ -242,13 +250,13 @@ impl IKeyMintProvisioning for KeyMintProvisioningService {
             return Err(binder_error::illegal_state(c"create client"));
         };
 
-        log::trace!(
+        log::info!(
             "appendProductIdentityCertificate: brand: {}, device: {}, product: {}",
             String::from_utf8_lossy(&brand).as_ref(),
             String::from_utf8_lossy(&device).as_ref(),
             String::from_utf8_lossy(&product).as_ref()
         );
-        log::trace!(
+        log::info!(
             "appendProductIdentityCertificate: serial: {}, manufacturer: {}, model: {}",
             String::from_utf8_lossy(&serial).as_ref(),
             String::from_utf8_lossy(&manufacturer).as_ref(),
