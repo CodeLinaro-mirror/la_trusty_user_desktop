@@ -226,11 +226,6 @@ impl IKeyMintProvisioning for KeyMintProvisioningService {
             check_non_empty(product_data.get_manufacturer().as_bytes().to_vec(), "manufacturer")?;
         let model = check_non_empty(product_data.get_model().as_bytes().to_vec(), "model")?;
 
-        let Ok(mut km) = KeyMintSecureLegacyClient::new() else {
-            log::error!("failed to create KeyMint legacy client");
-            return Err(binder_error::illegal_state(c"create client"));
-        };
-
         log::info!(
             "appendProductIdentityCertificate: brand: {}, device: {}, product: {}",
             String::from_utf8_lossy(&brand).as_ref(),
@@ -256,10 +251,9 @@ impl IKeyMintProvisioning for KeyMintProvisioningService {
             meid: Vec::new(),
         };
 
-        km.set_attestation_ids(ids).map_err(|e| {
-            log::error!("Failed to set attestation IDs: {e}");
-            binder_error::attestation_unsuccessful()
-        })?;
+        // Finally, send the device ids to the TEE and Strongbox KeyMint TAs.
+        crate::set_attestation_ids_in_keymint_tas(&ids)
+            .map_err(|_| binder_error::attestation_unsuccessful())?;
 
         log::info!("Sending OK");
         Ok(())

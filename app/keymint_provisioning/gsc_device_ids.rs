@@ -18,7 +18,6 @@
 
 use gsc_svc_client::tpm_commands::get_device_ids::Subcommand;
 use gsc_svc_client::GscServiceClient;
-use keymint_legacy_client::KeyMintSecureLegacyClient;
 use kmr_wire::legacy::SetAttestationIdsRequest;
 use log::error;
 use tipc::TipcError;
@@ -80,15 +79,8 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
         _ => {}
     }
 
-    let mut km = KeyMintSecureLegacyClient::new().map_err(|e| {
-        error!("failed to create KeyMint legacy client: {e}");
-        TipcError::UnknownError
-    })?;
-
-    km.set_attestation_ids(ids).map_err(|e| {
-        error!("Failed to set attestation IDs: {e}");
-        TipcError::UnknownError
-    })?;
+    // Finally, send the device ids to the TEE and Strongbox KeyMint TAs.
+    crate::set_attestation_ids_in_keymint_tas(&ids).map_err(|_| TipcError::UnknownError)?;
 
     log::info!("provision_device_ids_from_gsc: success");
 

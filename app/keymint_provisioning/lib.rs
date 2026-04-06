@@ -18,6 +18,8 @@ mod gsc_device_ids;
 mod keymint_provisioning_service;
 mod proto;
 
+use keymint_legacy_client::{KeyMintClientError, KeyMintSecureLegacyClient};
+use kmr_wire::legacy::SetAttestationIdsRequest;
 use rpcbinder::RpcServer;
 use std::rc::Rc;
 use tipc::{service_dispatcher, wrap_service, Manager, PortCfg, TipcError};
@@ -75,6 +77,26 @@ pub fn init_and_start_loop() -> Result<(), TipcError> {
         .expect("Could not create service manager")
         .run_event_loop()
         .expect("Keymint Provisioning app event loop failed");
+
+    Ok(())
+}
+
+/// Helper function to send the attestation ids to the default TEE and StrongBox
+/// KeyMint TAs.
+fn set_attestation_ids_in_keymint_tas(
+    ids: &SetAttestationIdsRequest,
+) -> Result<(), KeyMintClientError> {
+    let mut km = KeyMintSecureLegacyClient::new()
+        .inspect_err(|e| log::error!("Failed to create TEE KeyMint legacy client: {e}"))?;
+
+    km.set_attestation_ids(ids.clone())
+        .inspect_err(|e| log::error!("Failed to set attestation IDs in TEE KeyMint: {e}"))?;
+
+    let mut km = KeyMintSecureLegacyClient::new_strongbox()
+        .inspect_err(|e| log::error!("Failed to create StrongBox KeyMint legacy client: {e}"))?;
+
+    km.set_attestation_ids(ids.clone())
+        .inspect_err(|e| log::error!("Failed to set attestation IDs in StrongBox KeyMint: {e}"))?;
 
     Ok(())
 }
