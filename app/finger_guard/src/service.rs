@@ -35,7 +35,7 @@ use android_desktop_security_finger_guard::aidl::android::desktop::security::fin
     SdcpClientSessionResponse::SdcpClientSessionResponse, SensorUserPair::SensorUserPair,
 };
 use binder::Interface;
-use log::error;
+use log::{error, info};
 use once_cell::sync::OnceCell;
 use std::collections::BTreeMap;
 use std::default::Default;
@@ -488,7 +488,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
                 self.state
                     .trusty
                     .load_init_params()
-                    .inspect_err(|e| error!("failed to load init_params: {e:?}"))
+                    .inspect_err(|e| info!("failed to load init_params: {e:?}"))
             })
             .ok()
     }
@@ -500,7 +500,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
                 self.state
                     .trusty
                     .load_sdcp_params()
-                    .inspect_err(|e| error!("failed to load sdcp_params: {e:?}"))
+                    .inspect_err(|e| info!("failed to load sdcp_params: {e:?}"))
             })
             .ok()
     }
@@ -674,7 +674,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             .state
             .trusty
             .load_authenticator_id(&file_name)
-            .inspect_err(|e| error!("failed to read authenticator id: {e:?}"))
+            .inspect_err(|e| info!("failed to read authenticator id: {e:?}"))
             .unwrap_or_default();
         Ok(authenticator_id)
     }
