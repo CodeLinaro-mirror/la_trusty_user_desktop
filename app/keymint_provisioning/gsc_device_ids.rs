@@ -73,6 +73,10 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
             ids.manufacturer = b"ASUS".to_vec();
             ids.model = b"CX9406CAA_CB9406CAA".to_vec();
         }
+        // sapphire EVT devices
+        (b"sapphire", b"Lenovo", b"DUET CB 13M96P11") => {
+            ids.model = b"DUET 13M9611".to_vec();
+        }
         _ => {}
     }
 
