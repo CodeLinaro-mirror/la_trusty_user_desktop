@@ -273,6 +273,14 @@ mod trusty {
             let handle = tipc::Handle::connect(KEYMASTER_PORT)?;
             Ok(Self(TipcHandleKeyMintInterface(handle)))
         }
+
+        /// Create a new `KeyMintSecureLegacyClient` that connects to the StrongBox
+        /// Trusty KeyMint secure legacy port.
+        pub fn new_strongbox() -> Result<Self, KeyMintClientError> {
+            const KEYMASTER_PORT: &std::ffi::CStr = c"com.android.trusty.keymaster.strongbox";
+            let handle = tipc::Handle::connect(KEYMASTER_PORT)?;
+            Ok(Self(TipcHandleKeyMintInterface(handle)))
+        }
     }
 }
 
