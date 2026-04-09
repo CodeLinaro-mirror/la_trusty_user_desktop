@@ -22,10 +22,15 @@ use log::info;
 use protobuf::{self, Message};
 use storage::{OpenMode, Port, SecureFile, Session};
 
+use crate::attestation_ids::AttestationIdsWrapper;
 use kmr_common::vec_try_with_capacity;
 use kmr_wire::keymint;
+use kmr_wire::AttestationIdInfo;
 
 const PORT: Port = Port::TamperDetectPersist;
+
+/// Name of file holding attestation device ID information
+const KM_ATTESTATION_ID_FILENAME: &str = "AttestationIds";
 
 /// Filename for holding UDS Certificate.
 const KM_RKP_UDS_CERT_FILENAME: &str = "UdsCerts";
@@ -108,6 +113,36 @@ pub(crate) fn read_uds_cert() -> Result<Vec<keymint::Certificate>, Error> {
         certificates.push(km_cert_pb);
     }
     Ok(certificates)
+}
+
+/// Saves the provided attestation IDs to secure storage.
+pub(crate) fn provision_attestation_ids(wrapper: AttestationIdsWrapper) -> Result<(), Error> {
+    let attest_ids: keymaster_attributes::AttestationIds = wrapper.into();
+    let session = new_storage_session()?;
+    session.write_protobuf(KM_ATTESTATION_ID_FILENAME, &attest_ids)?;
+    session.commit()
+}
+
+/// Delete all attestation IDs from secure storage.
+pub(crate) fn delete_attestation_ids() -> Result<(), Error> {
+    let session = new_storage_session()?;
+    session.delete_file(KM_ATTESTATION_ID_FILENAME)?;
+    session.commit()
+}
+
+/// Retrieve the attestation ID information from secure storage.
+fn read_attestation_ids() -> Result<AttestationIdInfo, Error> {
+    new_storage_session()?
+        .read_protobuf::<keymaster_attributes::AttestationIds>(KM_ATTESTATION_ID_FILENAME)
+        .map(|data| AttestationIdsWrapper::from(data).into())
+}
+
+pub(crate) fn get_attestation_ids() -> Result<Option<AttestationIdInfo>, Error> {
+    let ids = read_attestation_ids()?;
+    if ids == AttestationIdInfo::default() {
+        return Ok(None);
+    }
+    Ok(Some(ids))
 }
 
 /// An abstract interface for a transactional secure storage session.

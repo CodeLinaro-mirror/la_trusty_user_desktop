@@ -301,8 +301,10 @@ impl StrongBox {
 
     pub fn set_attestation_id_info(&mut self, info: AttestationIdInfo) -> bool {
         if self.attestation_id_info.is_some() {
+            warn!("Non-secure set attestation ids message ignored!");
             false
         } else {
+            info!("Attestation ids set from non-secure message!");
             self.attestation_id_info = Some(info);
             true
         }
@@ -342,8 +344,8 @@ impl StrongBox {
         &self.rpc_info
     }
 
-    pub fn rpc_device_info_cbor(&self) -> Result<Vec<u8>, Error> {
-        let ids = self.attestation_id_info().ok_or_else(|| {
+    pub fn rpc_device_info_cbor(&mut self) -> Result<Vec<u8>, Error> {
+        let ids = self.get_attestation_ids().ok_or_else(|| {
             km_err!(AttestationIdsNotProvisioned, "attestation ID info not available")
         })?;
         let boot_info = self
@@ -403,6 +405,23 @@ impl StrongBox {
             "vendor_patch_level" => hal_info.vendor_patchlevel,
         })?;
         serialize_cbor(&value)
+    }
+
+    /// Retrieve the attestation ID information for the device, if available.
+    fn get_attestation_ids(&mut self) -> Option<AttestationIdInfo> {
+        if self.attestation_id_info().is_none() {
+            // If we haven't set attestation ids yet, read them from secure
+            // storage and cache them.
+            match crate::fake_sb::secure_storage_manager::get_attestation_ids() {
+                Ok(Some(ids)) => {
+                    info!("Attestation IDs read from secure storage and now cached");
+                    self.attestation_id_info = Some(ids);
+                }
+                Ok(None) => warn!("Attestation IDs not yet available"),
+                Err(e) => error!("Failed to retrieve attestation IDs: {e:?}"),
+            }
+        }
+        self.attestation_id_info.clone()
     }
 }
 

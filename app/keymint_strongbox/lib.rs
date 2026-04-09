@@ -36,8 +36,8 @@ use trusty_std::alloc::TryAllocFrom;
 use zerocopy::{FromBytes, IntoBytes, KnownLayout, Unaligned};
 
 use kmr_wire::legacy::{
-    self, AppendUdsCertificateResponse, ClearUdsCertificateResponse, TrustyMessageId,
-    TrustyPerformOpReq, TrustyPerformOpRsp,
+    self, AppendUdsCertificateResponse, ClearUdsCertificateResponse, SetAttestationIdsKM3Response,
+    SetAttestationIdsResponse, TrustyMessageId, TrustyPerformOpReq, TrustyPerformOpRsp,
 };
 
 macro_rules! km_from_tpm {
@@ -62,6 +62,7 @@ macro_rules! km_from_tpm {
 // #[cfg(fake_strongbox)]
 mod fake_sb;
 
+mod attestation_ids;
 mod device;
 mod operation;
 mod rkp;
@@ -269,6 +270,14 @@ impl KMLegacyService {
             TrustyPerformOpReq::ClearUdsCertificate(..) => {
                 fake_sb::secure_storage_manager::maybe_delete_uds_cert_chain()?;
                 Ok(TrustyPerformOpRsp::ClearUdsCertificate(ClearUdsCertificateResponse {}))
+            }
+            TrustyPerformOpReq::SetAttestationIds(req) => {
+                fake_sb::secure_storage_manager::provision_attestation_ids(req.into())?;
+                Ok(TrustyPerformOpRsp::SetAttestationIds(SetAttestationIdsResponse {}))
+            }
+            TrustyPerformOpReq::SetAttestationIdsKM3(req) => {
+                fake_sb::secure_storage_manager::provision_attestation_ids(req.into())?;
+                Ok(TrustyPerformOpRsp::SetAttestationIdsKM3(SetAttestationIdsKM3Response {}))
             }
             _ => {
                 error!("KeyMint Strongbox TA: failed to process unimplemented legacy command!");

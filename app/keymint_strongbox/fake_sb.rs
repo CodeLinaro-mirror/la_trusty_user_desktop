@@ -36,7 +36,7 @@ use tipc::{
 use trusty_std::alloc::TryAllocFrom;
 
 #[allow(warnings)]
-mod keymaster_attributes;
+pub mod keymaster_attributes;
 pub mod secure_storage_manager;
 
 /// Port that handles new style keymint messages from non-secure world
