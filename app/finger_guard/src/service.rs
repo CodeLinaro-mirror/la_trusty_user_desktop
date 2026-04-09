@@ -307,14 +307,14 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         if !matches!(*sensor_session, SensorSession::Idle) {
             return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
         }
-        // Record the attempt with the auth rate limiter then start a new auth session.
+        // Auth rate limiter will decide whether to start a new auth session.
         let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
         let arl = auth_rate_limiters
             .get_mut(&sensor_state_index)
             .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
-        // If the attempt is not rate limited, the current attempt count is returned and
-        // ignored for now.
-        let _ = arl.increment_attempt_counter().wrap_lockout_status_err()?;
+        if let Some(lockout) = arl.get_lockout_status() {
+            return Err(lockout).wrap_lockout_status_err();
+        }
         let hmac = crypto::sensor_session_message_hmac(
             &self.sk,
             &nonce,
@@ -339,6 +339,12 @@ impl<T: TrustyEnvironment> ClientSession<T> {
             return Err(ServiceError::StateUnavailable("no ongoing auth session"));
         }
         let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
+        let arl = auth_rate_limiters
+            .get_mut(&sensor_state_index)
+            .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
+        // If the attempt is not rate limited, the current attempt count is returned and
+        // ignored for now.
+        let _ = arl.increment_attempt_counter().wrap_lockout_status_err()?;
         // Close the session.
         let session = mem::take(&mut *sensor_session);
         let SensorSession::Auth { ref nonce, challenge } = session else {
@@ -359,10 +365,7 @@ impl<T: TrustyEnvironment> ClientSession<T> {
             if hmac != result.mac.as_slice() {
                 return Err(ServiceError::BadMac("authentication result"));
             }
-            // Get the auth rate limiter and clear the counter.
-            let arl = auth_rate_limiters
-                .get_mut(&sensor_state_index)
-                .ok_or(ServiceError::StateUnavailable("auth rate limiter"))?;
+            // Clear the attempt counter.
             arl.reset_attempt_counter();
 
             // Produce a valid HAT signed by the auth token key.
@@ -749,13 +752,13 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             return Err(ServiceError::BadMac("hardware auth token"));
         }
         // Decide the reset behavior based on the |hat|'s authenticator type:
-        //     1. Password.
-        //        A knowledge factor (i.e. stronger factor) has been used. Both the
-        //        attempt counter and the timeout time needs reset --> a new rate limiter is
-        //        created.
-        //     2. Fingerprint (or another biometrics authenticator type value in the future).
-        //        Only reset the attempt counter. --> an existing rate limiter is required, and
-        //        only reset its attempt counter.
+        //     1. Password:
+        //        Representing a knowledge factor and both PIN and Password maps to this type.
+        //        Both timed lockout or permanent lockout must be reset. To accomplish this,
+        //        A new rate limiter is created to associate with the fingerprint factor.
+        //
+        //     2. Fingerprint.
+        //        The associated rate limiter must exist. Only the timed lockout is reset.
         let auth_type = AuthenticatorType::from(hat);
         match auth_type {
             AuthenticatorType::PASSWORD => {
@@ -1438,6 +1441,42 @@ mod test {
                 )
                 .unwrap();
         }
+    }
+
+    #[test]
+    fn test_finish_auth_session_timeout() {
+        // Setup: prepare and finish an enroll session, prepare an auth session then  advance the clock
+        // by the default timeout window.
+        let (simulated_clock, service, auth_token_key, client_session, sk) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_buffer::<32>();
+        let _ = client_session.prepareEnrollSession(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_buffer::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = client_session.finishEnrollSession(&sup, &enrollment_result, &nonce).unwrap();
+        let challenge = 0xc4a11e49e_i64;
+        let nonce = rng::generate_random_buffer::<32>();
+        let prepare_resp = client_session.prepareAuthSession(&sup, challenge, &nonce).unwrap();
+        simulated_clock.advance_time(lockout::DEFAULT_AUTH_TIMEOUT_WINDOW);
+
+        // Test: Even with the positive auth result, finish_auth_session should fail due to the timeout.
+        let hmac = crypto::compute_hmac!(
+            &sk,
+            &TestBlob(&prepare_resp.nonce),
+            &TestBlob(&sup.userId.to_le_bytes()),
+            &TestBlob(b"fpmcuauth")
+        )
+        .unwrap();
+        let auth_result = AuthenticationResult::from(hmac);
+        assert!(client_session.finishAuthSession(&sup, &auth_result).is_err());
     }
 
     #[test]

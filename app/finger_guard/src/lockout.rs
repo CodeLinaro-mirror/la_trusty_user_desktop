@@ -94,9 +94,8 @@ impl AuthRateLimiter {
     }
     /// Returns the current lockout status, based on the current time.
     pub fn get_lockout_status(&self) -> Option<LockoutStatus> {
-        let now = match self.clock.now() {
-            Ok(instant) => instant,
-            Err(_) => return Some(LockoutStatus::Unknown),
+        let Ok(now) = self.clock.now() else {
+            return Some(LockoutStatus::Unknown);
         };
         if (self.permanent_lockout_at <= now) || (self.next_attempt_locked_until == Instant::MAX) {
             return Some(LockoutStatus::Permanent);
@@ -108,12 +107,10 @@ impl AuthRateLimiter {
         }
     }
     /// Returns the attempt counter if it is not locked out, otherwise an error
-    /// indicating the lockout status. Should be used before authorizating a sensor session for
-    /// authentication.
+    /// indicating the lockout status.
     pub fn increment_attempt_counter(&mut self) -> Result<u32, LockoutStatus> {
-        let now = match self.clock.now() {
-            Ok(instant) => instant,
-            Err(_) => return Err(LockoutStatus::Unknown),
+        let Ok(now) = self.clock.now() else {
+            return Err(LockoutStatus::Unknown);
         };
         match self.get_lockout_status() {
             None => {
