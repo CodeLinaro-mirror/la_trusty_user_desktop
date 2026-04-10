@@ -55,4 +55,8 @@ interface IClientSession {
      * the challenge in prepareAuthSession. Otherwise, return an empty token.
      */
     HardwareAuthToken finishAuthSession(in SensorUserPair sensorUserPair, in AuthenticationResult result);
+    /**
+     * Cancel any pending session.
+     */
+    void cancelSession();
 }

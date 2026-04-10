@@ -157,7 +157,6 @@ enum SensorSession {
 struct ServiceState<T> {
     init_params: OnceCell<InitParams>,
     sdcp_params: OnceCell<SdcpParams>,
-    sensor_session: Mutex<SensorSession>,
     auth_token_key: OnceCell<crypto::Key>,
     device_boot_state: OnceCell<VerifiedBootState>,
     enrollment_challenges: Mutex<BTreeMap<AuthTokenChallenge, Instant>>,
@@ -212,6 +211,7 @@ impl<T: TrustyEnvironment> ServiceState<T> {
 // terminated unless the client shuts down.
 struct ClientSession<T> {
     state: Arc<ServiceState<T>>,
+    sensor_session: Mutex<SensorSession>,
     sk: crypto::Key,
 }
 
@@ -222,8 +222,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         hat: &HardwareAuthToken,
         nonce: crypto::Nonce,
     ) -> ServiceResult<PrepareEnrollSessionResponse> {
-        let (mut sensor_session, mut enrollment_challenges) =
-            lock_state!(self.state, sensor_session, enrollment_challenges);
+        let mut sensor_session = lock_state!(self, sensor_session);
+        let mut enrollment_challenges = lock_state!(self.state, enrollment_challenges);
         if !matches!(*sensor_session, SensorSession::Idle) {
             return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
         }
@@ -265,8 +265,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         result: &EnrollmentResult,
         nonce: crypto::Nonce,
     ) -> ServiceResult<FinishEnrollSessionResponse> {
-        let (mut sensor_session, mut auth_rate_limiters) =
-            lock_state!(self.state, sensor_session, auth_rate_limiters);
+        let mut sensor_session = lock_state!(self, sensor_session);
+        let mut auth_rate_limiters = lock_state!(self.state, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Enroll) {
             return Err(ServiceError::StateUnavailable("ongoing enroll session"));
         };
@@ -302,8 +302,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         challenge: i64,
         nonce: crypto::Nonce,
     ) -> ServiceResult<PrepareAuthSessionResponse> {
-        let (mut sensor_session, mut auth_rate_limiters) =
-            lock_state!(self.state, sensor_session, auth_rate_limiters);
+        let mut sensor_session = lock_state!(self, sensor_session);
+        let mut auth_rate_limiters = lock_state!(self.state, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Idle) {
             return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
         }
@@ -333,8 +333,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         sensor_user_pair: &SensorUserPair,
         result: &AuthenticationResult,
     ) -> ServiceResult<HardwareAuthToken> {
-        let (mut sensor_session, mut auth_rate_limiters) =
-            lock_state!(self.state, sensor_session, auth_rate_limiters);
+        let mut sensor_session = lock_state!(self, sensor_session);
+        let mut auth_rate_limiters = lock_state!(self.state, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Auth { .. }) {
             return Err(ServiceError::StateUnavailable("no ongoing auth session"));
         }
@@ -387,6 +387,13 @@ impl<T: TrustyEnvironment> ClientSession<T> {
             Ok(EMPTY_HAT)
         }
     }
+
+    fn cancel_session(&self) -> ServiceResult<()> {
+        let mut sensor_session = lock_state!(self, sensor_session);
+        // Close any pending session.
+        let _ = mem::take(&mut *sensor_session);
+        Ok(())
+    }
 }
 
 impl<T: TrustyEnvironment> Interface for ClientSession<T> {}
@@ -435,6 +442,9 @@ impl<T: TrustyEnvironment> IClientSession for ClientSession<T> {
             Self::finish_auth_session(self, sensor_user_pair, result),
         )
     }
+    fn cancelSession(&self) -> binder::Result<()> {
+        service_result_to_binder_result("cancelSession", Self::cancel_session(self))
+    }
 }
 
 /// Implements the `IFingerGuard` AIDL interface for other Trusty apps to call.
@@ -473,7 +483,6 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             state: Arc::new(ServiceState {
                 init_params: OnceCell::new(),
                 sdcp_params: OnceCell::new(),
-                sensor_session: Default::default(),
                 auth_token_key: Default::default(),
                 device_boot_state: Default::default(),
                 enrollment_challenges: Default::default(),
@@ -557,7 +566,11 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             b"tpm_seed", // aad = "tpm_seed"
             &init_params.tpm_seed,
         )?;
-        let client_session = ClientSession { state: Arc::clone(&self.state), sk: new_sk.into() };
+        let client_session = ClientSession {
+            state: Arc::clone(&self.state),
+            sensor_session: Default::default(),
+            sk: new_sk.into(),
+        };
         let session_response = aidl::make_client_session_response(
             &nonce,
             &wrapped_tpm_seed,
@@ -625,7 +638,11 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             b"tpm_seed", // aad = "tpm_seed"
             &sdcp_params.tpm_seed,
         )?;
-        let client_session = ClientSession { state: Arc::clone(&self.state), sk: new_sk.into() };
+        let client_session = ClientSession {
+            state: Arc::clone(&self.state),
+            sensor_session: Default::default(),
+            sk: new_sk.into(),
+        };
         let session_response = aidl::make_sdcp_client_session_response(
             &server_public_key,
             &nonce,
@@ -1316,6 +1333,63 @@ mod test {
         assert!(
             crypto::compute_hmac!(&auth_token_key, &valid_hat).unwrap() == valid_hat.mac.as_slice()
         );
+    }
+
+    #[test]
+    fn test_cancel_enroll_session() {
+        // Setup: prepare an enroll session
+        let (_, service, auth_token_key, client_session, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let id_before = service.read_authenticator_id(&sup).unwrap();
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_buffer::<32>();
+        let _ = client_session.prepareEnrollSession(&sup, &hat, &nonce).unwrap();
+
+        // Test: cancelSession should succeed and authenticator id should not change.
+        client_session.cancelSession().unwrap();
+        let id_after = service.read_authenticator_id(&sup).unwrap();
+        assert_eq!(id_before, id_after);
+    }
+
+    #[test]
+    fn test_cancel_authentication_session() {
+        // Setup: prepare and finish an enroll session
+        let (_, service, auth_token_key, client_session, _) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_buffer::<32>();
+        let _ = client_session.prepareEnrollSession(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_buffer::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = client_session.finishEnrollSession(&sup, &enrollment_result, &nonce).unwrap();
+
+        // Test: cancelSession should succeed and doesn't counts as auth attempt.
+        for _ in 0..10 {
+            let challenge = 0xc4a11e49e_i64;
+            let nonce = rng::generate_random_buffer::<32>();
+            let _ = client_session.prepareAuthSession(&sup, challenge, &nonce).unwrap();
+            client_session.cancelSession().unwrap();
+        }
+    }
+
+    #[test]
+    fn test_cancel_session_always_ok() {
+        let (_, _, _, client_session, _) = service_setup();
+        client_session.cancelSession().unwrap();
     }
 
     #[test]
