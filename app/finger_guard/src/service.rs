@@ -165,23 +165,34 @@ struct ServiceState<T> {
     trusty: T,
 }
 
-// Helper macro that will lock the specified set of fields on service state.
+// Helper macro that will lock the specified set of fields on a set of state objects.
 //
 // If any of the lock acquisitions fail this will return an Err(ServiceError::LockAcquire). The
-// intent is for this macro to be used within an interface implementation function that returns
-// ServiceResult to produce the snippet of code used to lock any state functions.
+// intent is for this lock to happen a single time within all service implementations in order to
+// minimize the chance of deadlocks from having different locks active at different times. This
+// still requires you to adopt a consistent ordering for your lock acquisitions.
+//
+// The most straightforward way to use this macro is to lock fields on a single object:
+//     let a, b = lock_state!(my.object, a, b);
+// This will locks fields "a" and "by" on "my.object", returning references to the locked values as
+// a tuple. If you need to lock fields on multiple objects you can separate them with semicolons:
+//     let a, b, c, = lock_state!(my.object, a, b; other.thing, c);
+// This will lock "a" and "b" on my.object and lock "c" on other.thing, returning a tuple with all
+// of the references. Currently you cannot have multiple fields with the same name across different
+// objects, because handling collisions would significantly complicate the macro implementation.
 macro_rules! lock_state {
-    ($state:expr, $($field:ident),+) => {
+    ($($state:expr, $($field:ident),+);+) => {
         {
+            $(
             let state = &($state);
             $(
             let $field = state
                 .$field
                 .try_lock()
                 .map_err(|_| ServiceError::LockAcquire(stringify!($field)))?;
-            )+
+            )+)+
             // Note that this evaluates to single value for 1 field, a tuple for 2+ fields.
-            ($($field),+)
+            ($($($field),+),+)
         }
     };
 }
@@ -222,8 +233,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         hat: &HardwareAuthToken,
         nonce: crypto::Nonce,
     ) -> ServiceResult<PrepareEnrollSessionResponse> {
-        let mut sensor_session = lock_state!(self, sensor_session);
-        let mut enrollment_challenges = lock_state!(self.state, enrollment_challenges);
+        let (mut sensor_session, mut enrollment_challenges) =
+            lock_state!(self, sensor_session; self.state, enrollment_challenges);
         if !matches!(*sensor_session, SensorSession::Idle) {
             return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
         }
@@ -265,8 +276,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         result: &EnrollmentResult,
         nonce: crypto::Nonce,
     ) -> ServiceResult<FinishEnrollSessionResponse> {
-        let mut sensor_session = lock_state!(self, sensor_session);
-        let mut auth_rate_limiters = lock_state!(self.state, auth_rate_limiters);
+        let (mut sensor_session, mut auth_rate_limiters) =
+            lock_state!(self, sensor_session; self.state, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Enroll) {
             return Err(ServiceError::StateUnavailable("ongoing enroll session"));
         };
@@ -302,8 +313,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         challenge: i64,
         nonce: crypto::Nonce,
     ) -> ServiceResult<PrepareAuthSessionResponse> {
-        let mut sensor_session = lock_state!(self, sensor_session);
-        let mut auth_rate_limiters = lock_state!(self.state, auth_rate_limiters);
+        let (mut sensor_session, mut auth_rate_limiters) =
+            lock_state!(self, sensor_session; self.state, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Idle) {
             return Err(ServiceError::StateAlreadyExists("ongoing sensor session"));
         }
@@ -333,8 +344,8 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         sensor_user_pair: &SensorUserPair,
         result: &AuthenticationResult,
     ) -> ServiceResult<HardwareAuthToken> {
-        let mut sensor_session = lock_state!(self, sensor_session);
-        let mut auth_rate_limiters = lock_state!(self.state, auth_rate_limiters);
+        let (mut sensor_session, mut auth_rate_limiters) =
+            lock_state!(self, sensor_session; self.state, auth_rate_limiters);
         if !matches!(*sensor_session, SensorSession::Auth { .. }) {
             return Err(ServiceError::StateUnavailable("no ongoing auth session"));
         }
