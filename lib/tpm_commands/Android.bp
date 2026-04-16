@@ -20,6 +20,7 @@ rust_defaults {
         "liblog_rust",
         "libopen_enum",
         "libopenssl",
+        "libstatic_assertions",
         "libthiserror",
         "libzerocopy",
     ],
@@ -33,6 +34,7 @@ rust_library {
     host_supported: true,
     srcs: ["lib.rs"],
     defaults: ["libdesktop_hwsec_tpm_commands_defaults"],
+    vendor_available: true,
 }
 
 rust_test_host {
