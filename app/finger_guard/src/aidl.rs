@@ -71,7 +71,7 @@ pub(crate) use impl_export;
 /// Normally this is unnecessary and you can just call export() directly, but if type exports
 /// multiple fields it may be ambiguous which export you want to call.
 macro_rules! export_field {
-    ($value:expr => $external:ident.$field:ident) => {
+    ($value:expr_2021 => $external:ident.$field:ident) => {
         <_ as crate::aidl::ExportAidlField<
             $external,
             { std::mem::offset_of!($external, $field) },

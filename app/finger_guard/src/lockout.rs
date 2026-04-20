@@ -125,7 +125,7 @@ impl AuthRateLimiter {
                     .max_by_key(|ds| ds.attempt_count);
                 self.next_attempt_locked_until = delay_schedule.map_or(Instant::MIN, |s| match s {
                     DelaySchedule { attempt_count: _, duration: PERMANENT_DELAY } => Instant::MAX,
-                    DelaySchedule { attempt_count: _, ref duration } => now + *duration,
+                    DelaySchedule { attempt_count: _, duration } => now + *duration,
                 });
                 Ok(self.attempt_counter)
             }

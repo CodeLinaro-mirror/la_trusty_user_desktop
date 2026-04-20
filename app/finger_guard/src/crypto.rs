@@ -479,7 +479,7 @@ impl HmacGenerator {
 /// number of arguments.
 #[macro_export]
 macro_rules! _compute_hmac {
-    ($key:expr, $($signable:expr),*) => {
+    ($key:expr_2021, $($signable:expr_2021),*) => {
         (|| {
             let mut generator = $crate::crypto::HmacGenerator::new($key)?;
             $(generator.update($signable)?;)*
@@ -530,7 +530,7 @@ impl Default for HashGenerator {
 /// Macro which computes an Sha256 from a number of byte slices.
 #[macro_export]
 macro_rules! _compute_sha256 {
-    ($($hashable:expr),*) => {
+    ($($hashable:expr_2021),*) => {
         {
             let mut generator = $crate::crypto::HashGenerator::new();
             $(generator.update($hashable);)*
