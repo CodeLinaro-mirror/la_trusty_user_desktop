@@ -362,6 +362,9 @@ pub mod generate_ecdsa_p256_keypair {
 ///   follows, in 32-bit words.
 /// - [ n bytes ] Serialized KeyMint tags. Each tag consists of a 32-bit tag
 ///   word followed by an optional, 32-bit aligned payload.
+/// - [ * bytes ] optional serialized attestation key blob
+/// - [ 4 bytes ] attestation issuer subject length
+/// - [ * bytes ] 32-bit padded issuer subject
 ///
 /// Output Buffer (`buf`):
 /// A KeyCreationResult structure containing the key blob and an empty
@@ -376,7 +379,7 @@ pub mod generate_key {
 
     use super::*;
 
-    /// This command has no inputs, so Request is an empty struct.
+    /// The GSC equivalent of a kmr_wire::GenerateKeyRequest.
     #[derive(Debug, Eq, IntoBytes, FromBytes, KnownLayout, Immutable, PartialEq, Unaligned)]
     #[repr(C)]
     pub struct Request {
@@ -392,26 +395,29 @@ pub mod generate_key {
         type Err = Error;
 
         fn expected_size(params: &Self::BuildParams) -> Result<u32, Self::Err> {
-            let static_size = WORD_SIZE * 2; // Attestation key size and issuer size.
-            let (attestation_key_size, issuer_subject_size) = params
-                .attestation_key
-                .as_ref()
-                .map_or((0, 0), |a| (a.key_blob.len(), a.issuer_subject_name.len()));
-
-            // We expect the key blob size to be aligned to the word boundary
-            if attestation_key_size % WORD_SIZE != 0 {
-                return Err(km_err!(EncodingError, "attestation_key not padded correctly"));
-            }
-
-            static_size
+            let mut size = WORD_SIZE
                 .checked_add(key_param::expected_size(&params.key_params))
-                .ok_or(km_err!(EncodingError, ""))?
-                .checked_add(attestation_key_size)
-                .ok_or(km_err!(EncodingError, ""))?
-                .checked_add(issuer_subject_size.next_multiple_of(WORD_SIZE))
-                .ok_or(km_err!(EncodingError, ""))?
-                .try_into()
-                .map_err(|_| km_err!(EncodingError, ""))
+                .ok_or(km_err!(EncodingError, ""))?;
+
+            if let Some(attestation_key) = params.attestation_key.as_ref() {
+                // The encoded attestation key size is included in its key blob.
+                let attestation_key_size = attestation_key.key_blob.len();
+                let issuer_subject_size = attestation_key.issuer_subject_name.len();
+
+                // We expect the key blob size to be aligned to the word boundary
+                if attestation_key_size % WORD_SIZE != 0 {
+                    return Err(km_err!(EncodingError, "attestation_key not padded correctly"));
+                }
+
+                size = size
+                    .checked_add(WORD_SIZE) // Issuer size encoding.
+                    .ok_or(km_err!(EncodingError, ""))?
+                    .checked_add(attestation_key_size)
+                    .ok_or(km_err!(EncodingError, ""))?
+                    .checked_add(issuer_subject_size.next_multiple_of(WORD_SIZE))
+                    .ok_or(km_err!(EncodingError, ""))?;
+            }
+            size.try_into().map_err(|_| km_err!(EncodingError, "encoded size is too large"))
         }
 
         fn init(&mut self, params: Self::BuildParams) -> Result<(), Self::Err> {
@@ -1059,5 +1065,58 @@ pub mod abort {
         fn try_from(_response: &mut Response) -> Result<kmr_wire::AbortResponse, Error> {
             Ok(kmr_wire::AbortResponse {})
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kmr_wire::keymint::*;
+
+    #[test]
+    fn test_generate_key_request_serialization_no_attestation() {
+        let params = GenerateKeyRequest {
+            key_params: vec![
+                KeyParam::Algorithm(kmr_wire::keymint::Algorithm::Hmac),
+                KeyParam::KeySize(KeySizeInBits(128)),
+                KeyParam::Purpose(kmr_wire::keymint::KeyPurpose::Sign),
+                KeyParam::Purpose(kmr_wire::keymint::KeyPurpose::Verify),
+                KeyParam::Digest(kmr_wire::keymint::Digest::Sha256),
+                KeyParam::MinMacLength(128),
+            ],
+            attestation_key: None,
+        };
+
+        let size = generate_key::Request::expected_size(&params).expect("expected_size failed");
+        assert_eq!(size, 52); // 4 (tags length) + 6 * 8 (tags)
+
+        let mut buf = vec![0u8; size as usize];
+        let request =
+            generate_key::Request::mut_from_bytes(&mut buf).expect("mut_from_bytes failed");
+        request.init(params).expect("Failed to initialize GenerateKeyRequest");
+    }
+
+    #[test]
+    fn test_generate_key_request_serialization_with_attestation() {
+        let params = GenerateKeyRequest {
+            key_params: vec![
+                KeyParam::Algorithm(kmr_wire::keymint::Algorithm::Hmac),
+                KeyParam::KeySize(KeySizeInBits(128)),
+            ],
+            attestation_key: Some(AttestationKey {
+                key_blob: vec![0x11, 0x22, 0x33, 0x44],
+                attest_key_params: Vec::new(),
+                issuer_subject_name: vec![0x66, 0x77, 0x88],
+            }),
+        };
+
+        let size = generate_key::Request::expected_size(&params).expect("expected_size failed");
+        // 4 (tags length) + 2 * 8 (tags) + 4 (subject length) + 4 (key blob) + 4 (subject) = 32
+        assert_eq!(size, 32);
+
+        let mut buf = vec![0u8; size as usize];
+        let request =
+            generate_key::Request::mut_from_bytes(&mut buf).expect("mut_from_bytes failed");
+        request.init(params).expect("Failed to initialize GenerateKeyRequest");
     }
 }
