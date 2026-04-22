@@ -253,11 +253,6 @@ impl StrongBox {
             PerformOpReq::SetHalVersion(_req) => {
                 op_ok_rsp(PerformOpRsp::SetHalVersion(SetHalVersionResponse {}))
             }
-            PerformOpReq::GetRootOfTrustChallenge(_req) => {
-                op_ok_rsp(PerformOpRsp::GetRootOfTrustChallenge(GetRootOfTrustChallengeResponse {
-                    ret: [0u8; 16],
-                }))
-            }
 
             _ => error_rsp(ErrorCode::Unimplemented as i32),
         }
