@@ -26,6 +26,7 @@ MODULE_RUST_EDITION := 2021
 MODULE_CRATE_NAME := keymint_strongbox
 
 MODULE_LIBRARY_DEPS += \
+        $(DESKTOP_TRUSTY_BUILD_PARAMS_RS) \
 	$(call FIND_CRATE,libc) \
 	$(call FIND_CRATE,log) \
 	$(call FIND_CRATE,protobuf) \
@@ -41,6 +42,7 @@ MODULE_LIBRARY_DEPS += \
 	trusty/user/base/lib/trusty-log \
 	trusty/user/base/lib/trusty-std \
 	trusty/user/desktop/interface/gscd \
+	trusty/user/desktop/lib/boot_info \
 	trusty/user/desktop/lib/gsc_svc_client \
 	trusty/user/desktop/lib/keymint_ta \
 	trusty/user/desktop/lib/tpm_commands \

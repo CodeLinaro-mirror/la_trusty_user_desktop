@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 The Android Open Source Project
+ * Copyright (C) 2026 The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -18,7 +18,7 @@ use crate::{device, operation, rkp};
 use android_system_desktop_security_gsc::aidl::android::system::desktop::security::gsc::IGsc::IGsc;
 use binder::Strong;
 use gsc_svc_client::GscServiceClient;
-use kmr_common::{km_err, try_to_vec, Error, ErrorKind};
+use kmr_common::{Error, ErrorKind, km_err, try_to_vec};
 use kmr_ta::{HalInfo, HardwareInfo, RpcInfo};
 use kmr_wire::{
     cbor,
@@ -47,11 +47,20 @@ impl StrongBox {
     pub fn new(hw_info: HardwareInfo, rpc_info: RpcInfo) -> Result<Self, Error> {
         let tpm = GscServiceClient::default().0;
 
+        let boot_info = if desktop_trusty_build_params::KEYMINT_ROT_NONSECURE {
+            None
+        } else {
+            Some(
+                boot_info::boot_info_from_dt()
+                    .expect("Failed to get boot info from DT for StrongBox"),
+            )
+        };
+
         Ok(Self {
             tpm,
             additional_attestation_info: None,
             attestation_id_info: None,
-            boot_info: None,
+            boot_info,
             hal_info: None,
             hw_info,
             rpc_info,
@@ -207,7 +216,7 @@ impl StrongBox {
                             return op_error_rsp(
                                 KeyMintOperation::SetAdditionalAttestationInfo,
                                 km_err!(InvalidTag, "unexpected tag"),
-                            )
+                            );
                         }
                     }
                 }
@@ -383,7 +392,7 @@ impl StrongBox {
                     HardwareTypeUnavailable,
                     "security level {:?} not supported",
                     l
-                ))
+                ));
             }
         };
 

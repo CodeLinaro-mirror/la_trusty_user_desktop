@@ -48,6 +48,7 @@ endif
 
 MODULE_LIBRARY_DEPS += \
 	$(DESKTOP_TRUSTY_BUILD_PARAMS_RS) \
+	$(call FIND_CRATE,log) \
 	frameworks/native/libs/binder/trusty/rust \
 	frameworks/native/libs/binder/trusty/rust/rpcbinder \
 	trusty/user/base/lib/bssl-crypto-rust \
@@ -62,6 +63,7 @@ MODULE_LIBRARY_DEPS += \
 	hardware/interfaces/security/authgraph/aidl \
 	trusty/user/base/lib/authgraph-rust/boringssl \
 	$(call FIND_CRATE,coset) \
+	trusty/user/desktop/lib/boot_info \
 
 MODULE_RUST_USE_CLIPPY := true
 

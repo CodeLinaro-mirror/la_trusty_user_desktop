@@ -32,6 +32,17 @@ FORCE_UDS_REMOTE_PROVISIONING = select(soong_config_variable("udsattestation", "
     default: "false",
 })
 
+VENDOR_SECURITY_PATCH = select(soong_config_variable("trusty_system_vm", "vendor_security_patch"), {
+    any @ value: value,
+    default: "",
+})
+
+KEYMINT_ROT_NONSECURE = select(soong_config_variable("trusty_system_vm", "keymint_rot_nonsecure"), {
+    true: "true",
+    false: "false",
+    default: "true",
+})
+
 genrule {
     name: "desktop_trusty_build_params_rs_src",
     out: ["lib.rs"],
@@ -45,6 +56,8 @@ genrule {
     "    echo 'pub const GSC_MAX_MSG_LEN: usize = " + GSC_MAX_MSG_LEN + ";'; " +
     "    echo 'pub const FORCE_UDS_REMOTE_PROVISIONING: bool = " +
     FORCE_UDS_REMOTE_PROVISIONING + ";'; " +
+    "    echo 'pub const VENDOR_SECURITY_PATCH: &str = \"" + VENDOR_SECURITY_PATCH + "\";' ; " +
+    "    echo 'pub const KEYMINT_ROT_NONSECURE: bool = " + KEYMINT_ROT_NONSECURE + ";'" +
     ") > $(out)",
 }
 
