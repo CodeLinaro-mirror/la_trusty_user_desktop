@@ -16,7 +16,7 @@
 
 use android_system_desktop_security_gsc::aidl::android::system::desktop::security::gsc::IGsc::IGsc;
 use binder::Strong;
-use kmr_common::{km_err, Error};
+use kmr_common::{km_err, rpc_err, Error};
 use kmr_wire::{
     GenerateCertificateRequestV2Request, GenerateCertificateRequestV2Response,
     GenerateEcdsaP256KeyPairRequest, GenerateEcdsaP256KeyPairResponse,
@@ -93,6 +93,10 @@ pub fn generate_ecdsa_p256_keypair(
     request: GenerateEcdsaP256KeyPairRequest,
     client: &Strong<dyn IGsc>,
 ) -> Result<GenerateEcdsaP256KeyPairResponse, Error> {
+    if request.test_mode {
+        return Err(rpc_err!(Removed, "test mode no longer supported"));
+    }
+
     do_rpc::<
         generate_ecdsa_p256_keypair::Request,
         generate_ecdsa_p256_keypair::Response,

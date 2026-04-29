@@ -605,7 +605,7 @@ mod tests {
         let tpm = GscServiceClient::default().0;
         assert_matches!(
             rkp::generate_ecdsa_p256_keypair(
-                GenerateEcdsaP256KeyPairRequest { test_mode: true },
+                GenerateEcdsaP256KeyPairRequest { test_mode: false },
                 &tpm
             ),
             Ok(_)
@@ -627,7 +627,7 @@ mod tests {
         let tpm = GscServiceClient::default().0;
 
         let ret = rkp::generate_ecdsa_p256_keypair(
-            GenerateEcdsaP256KeyPairRequest { test_mode: true },
+            GenerateEcdsaP256KeyPairRequest { test_mode: false },
             &tpm,
         );
         assert_matches!(ret.as_ref(), Ok(_));
@@ -647,7 +647,7 @@ mod tests {
         let tpm = GscServiceClient::default().0;
 
         let ret = rkp::generate_ecdsa_p256_keypair(
-            GenerateEcdsaP256KeyPairRequest { test_mode: true },
+            GenerateEcdsaP256KeyPairRequest { test_mode: false },
             &tpm,
         );
         assert_matches!(ret.as_ref(), Ok(_));
