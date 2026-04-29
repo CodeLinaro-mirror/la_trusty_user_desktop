@@ -154,6 +154,9 @@ impl StrongBox {
                 Ok(resp) => op_ok_rsp(PerformOpRsp::OperationUpdate(resp)),
                 Err(err) => op_error_rsp(KeyMintOperation::OperationUpdate, err),
             },
+            PerformOpReq::RpcGenerateCertificateRequest(_) => {
+                error_rsp(rpc::ErrorCode::Removed as i32)
+            }
             PerformOpReq::RpcGenerateCertificateV2Request(req) => match self.rpc_device_info_cbor()
             {
                 Ok(device_info) => {
