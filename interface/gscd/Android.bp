@@ -8,9 +8,11 @@ aidl_interface {
     backend: {
         rust: {
             enabled: true,
+            min_sdk_version: "34",
             apex_available: [
                 "//apex_available:platform",
                 "com.android.virt",
+                "com.google.android.widevine",
             ],
         },
         ndk: {

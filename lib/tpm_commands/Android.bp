@@ -32,6 +32,7 @@ rust_library {
     name: "libdesktop_hwsec_tpm_commands",
     crate_name: "desktop_hwsec_tpm_commands",
     host_supported: true,
+    min_sdk_version: "34",
     srcs: ["lib.rs"],
     defaults: ["libdesktop_hwsec_tpm_commands_defaults"],
     vendor_available: true,
