@@ -364,7 +364,7 @@ pub mod generate_ecdsa_p256_keypair {
 ///   word followed by an optional, 32-bit aligned payload.
 /// - [ * bytes ] optional serialized attestation key blob
 /// - [ 4 bytes ] attestation issuer subject length
-/// - [ * bytes ] 32-bit padded issuer subject
+/// - [ * bytes ] 32-bit padded DER-encoded X.500 issuer subject
 ///
 /// Output Buffer (`buf`):
 /// A KeyCreationResult structure containing the key blob and an empty
@@ -395,29 +395,27 @@ pub mod generate_key {
         type Err = Error;
 
         fn expected_size(params: &Self::BuildParams) -> Result<u32, Self::Err> {
-            let mut size = WORD_SIZE
-                .checked_add(key_param::expected_size(&params.key_params))
-                .ok_or(km_err!(EncodingError, ""))?;
+            // Encoded tag length + ( subject length or 0 attestation key length ).
+            let static_size = WORD_SIZE * 2;
+            let (attestation_key_size, issuer_subject_size) = params
+                .attestation_key
+                .as_ref()
+                .map_or((0, 0), |a| (a.key_blob.len(), a.issuer_subject_name.len()));
 
-            if let Some(attestation_key) = params.attestation_key.as_ref() {
-                // The encoded attestation key size is included in its key blob.
-                let attestation_key_size = attestation_key.key_blob.len();
-                let issuer_subject_size = attestation_key.issuer_subject_name.len();
-
-                // We expect the key blob size to be aligned to the word boundary
-                if attestation_key_size % WORD_SIZE != 0 {
-                    return Err(km_err!(EncodingError, "attestation_key not padded correctly"));
-                }
-
-                size = size
-                    .checked_add(WORD_SIZE) // Issuer size encoding.
-                    .ok_or(km_err!(EncodingError, ""))?
-                    .checked_add(attestation_key_size)
-                    .ok_or(km_err!(EncodingError, ""))?
-                    .checked_add(issuer_subject_size.next_multiple_of(WORD_SIZE))
-                    .ok_or(km_err!(EncodingError, ""))?;
+            // We expect the key blob size to be aligned to the word boundary
+            if attestation_key_size % WORD_SIZE != 0 {
+                return Err(km_err!(EncodingError, "attestation_key not padded correctly"));
             }
-            size.try_into().map_err(|_| km_err!(EncodingError, "encoded size is too large"))
+
+            static_size
+                .checked_add(key_param::expected_size(&params.key_params))
+                .ok_or(km_err!(EncodingError, ""))?
+                .checked_add(attestation_key_size)
+                .ok_or(km_err!(EncodingError, ""))?
+                .checked_add(issuer_subject_size.next_multiple_of(WORD_SIZE))
+                .ok_or(km_err!(EncodingError, ""))?
+                .try_into()
+                .map_err(|_| km_err!(EncodingError, ""))
         }
 
         fn init(&mut self, params: Self::BuildParams) -> Result<(), Self::Err> {
@@ -428,17 +426,24 @@ pub mod generate_key {
             );
 
             let remainder = key_param::serialize_key_params(&mut self.suffix, &params.key_params);
-            if let Some(attestation_key) = params.attestation_key {
-                let (attest_key, suffix) = remainder
-                    .split_at_mut_checked(attestation_key.key_blob.len())
-                    .ok_or(km_err!(EncodingError, "split response"))?;
-                attest_key.copy_from_slice(&attestation_key.key_blob);
-                let suffix =
-                    copy_u32le_prefixed_slice(suffix, &attestation_key.issuer_subject_name, true)?;
-                if !suffix.is_empty() {
-                    return Err(km_err!(EncodingError, ""));
+            let remainder = {
+                if let Some(attestation_key) = params.attestation_key {
+                    let (attest_key, suffix) = remainder
+                        .split_at_mut_checked(attestation_key.key_blob.len())
+                        .ok_or(km_err!(EncodingError, "split response"))?;
+                    attest_key.copy_from_slice(&attestation_key.key_blob);
+                    copy_u32le_prefixed_slice(suffix, &attestation_key.issuer_subject_name, true)?
+                } else {
+                    // Encode an attestation key length as 0 if it is missing. GSC strongbox code
+                    // expects a trailing 0 for an empty keyblob in the request.
+                    let (empty_len, remainder) = remainder
+                        .split_at_mut_checked(WORD_SIZE)
+                        .ok_or(km_err!(EncodingError, ""))?;
+                    empty_len.fill(0);
+                    remainder
                 }
-            } else if !remainder.is_empty() {
+            };
+            if !remainder.is_empty() {
                 return Err(km_err!(EncodingError, ""));
             }
 
@@ -1088,7 +1093,8 @@ mod tests {
         };
 
         let size = generate_key::Request::expected_size(&params).expect("expected_size failed");
-        assert_eq!(size, 52); // 4 (tags length) + 6 * 8 (tags)
+        assert_eq!(size, 56); // 4 (tags length) + 6 * 8 (tags) + 4 for the length (0) of no
+                              // attestation key.
 
         let mut buf = vec![0u8; size as usize];
         let request =
