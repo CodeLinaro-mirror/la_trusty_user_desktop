@@ -54,13 +54,10 @@ pub fn keymint_ta(
     // TODO(b/460252123): Do KDF(seed) instead.
     let auth_token_key_seed = bp.getAuthTokenKeySeed().expect("Could not get auth token key seed");
 
-    let mut ta = KeyMintTa::new_allowing_versions(
-        hw_info,
-        rpc_info,
-        imp,
-        dev,
-        vec![kmr_ta::KeyMintHalVersion::V4, kmr_ta::KeyMintHalVersion::V5],
-    );
+    let mut config = kmr_ta::Config::default();
+    config.allowed_aidl_versions =
+        vec![kmr_ta::KeyMintHalVersion::V4, kmr_ta::KeyMintHalVersion::V5];
+    let mut ta = KeyMintTa::new_with_config(hw_info, rpc_info, imp, dev, config);
     let hm = GscDeviceHmac { key: kmr_common::crypto::hmac::Key(auth_token_key_seed.to_vec()) };
     ta.set_device_hmac(alloc::boxed::Box::new(hm));
     ta
