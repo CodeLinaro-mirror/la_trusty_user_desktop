@@ -22,8 +22,8 @@ use crate::identifiers::SensorStateIndex;
 use crate::rng;
 use android_desktop_security_finger_guard::aidl::android::desktop::security::finger_guard::{
     AuthenticationResult::AuthenticationResult, ClientSessionResponse::ClientSessionResponse,
-    FinishEnrollSessionResponse::FinishEnrollSessionResponse, InitResponse::InitResponse,
-    PrepareAuthSessionResponse::PrepareAuthSessionResponse,
+    DevOptionsToken::DevOptionsToken, FinishEnrollSessionResponse::FinishEnrollSessionResponse,
+    InitResponse::InitResponse, PrepareAuthSessionResponse::PrepareAuthSessionResponse,
     PrepareEnrollSessionResponse::PrepareEnrollSessionResponse, SdcpClaim::SdcpClaim,
     SdcpClientSessionResponse::SdcpClientSessionResponse,
 };
@@ -404,6 +404,20 @@ impl HmacSignable for SensorSessionType {
     }
 }
 
+/// The types of FPMCU-specific operations
+pub enum FpmcuOpType {
+    /// Enable dev options for developer debugging
+    EnableDevOptions,
+}
+impl HmacSignable for FpmcuOpType {
+    fn update(&self, mut add_bytes: impl FnMut(&[u8]) -> ServiceResult<()>) -> ServiceResult<()> {
+        let name: &[u8] = match self {
+            FpmcuOpType::EnableDevOptions => b"enable_dev_options",
+        };
+        add_bytes(name)
+    }
+}
+
 // Define a type for the SHA-256 HMACs we use.
 blob_newtype!(Hmac, 32);
 // HMACs can also be used as keys, so we support Hmac->Key conversion.
@@ -418,6 +432,12 @@ impl From<Hmac> for AuthenticationResult {
         // An HMAC is only provided on a successful authentication, so the authenticated bit is
         // assumed to be true if you're constructing a result from an HMAC.
         Self { authenticated: true, mac: value.bytes }
+    }
+}
+// HMACs can be converted into fixed size arrays.
+impl From<Hmac> for DevOptionsToken {
+    fn from(value: Hmac) -> Self {
+        Self { mac: value.bytes }
     }
 }
 impl_blob_export!(Hmac(self) => SignedHat.mac as [u8]);

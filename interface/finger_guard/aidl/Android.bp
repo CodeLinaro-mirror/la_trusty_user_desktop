@@ -7,6 +7,7 @@ aidl_interface {
     srcs: [
         "android/desktop/security/finger_guard/AuthenticationResult.aidl",
         "android/desktop/security/finger_guard/ClientSessionResponse.aidl",
+        "android/desktop/security/finger_guard/DevOptionsToken.aidl",
         "android/desktop/security/finger_guard/EnrollmentResult.aidl",
         "android/desktop/security/finger_guard/FinishEnrollSessionResponse.aidl",
         "android/desktop/security/finger_guard/HardwareAuthToken.aidl",

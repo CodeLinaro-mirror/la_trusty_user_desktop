@@ -17,6 +17,7 @@
 package android.desktop.security.finger_guard;
 
 import android.desktop.security.finger_guard.AuthenticationResult;
+import android.desktop.security.finger_guard.DevOptionsToken;
 import android.desktop.security.finger_guard.EnrollmentResult;
 import android.desktop.security.finger_guard.FinishEnrollSessionResponse;
 import android.desktop.security.finger_guard.HardwareAuthToken;
@@ -59,4 +60,9 @@ interface IClientSession {
      * Cancel any pending session.
      */
     void cancelSession();
+    /**
+     * Unlocks FPMCU to use dev options.
+     * A MAC-based token is returned for HAL to unlock FPMCU dev options.
+     */
+    DevOptionsToken enableDevOptions(in byte[32] nonce);
 }

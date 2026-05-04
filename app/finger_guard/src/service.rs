@@ -27,10 +27,10 @@ use crate::sdcp_pki;
 use crate::time::{Clock, Instant};
 use android_desktop_security_finger_guard::aidl::android::desktop::security::finger_guard::{
     AuthenticationResult::AuthenticationResult, ClientSessionResponse::ClientSessionResponse,
-    EnrollmentResult::EnrollmentResult, FinishEnrollSessionResponse::FinishEnrollSessionResponse,
-    HardwareAuthToken::HardwareAuthToken, IClientSession::IClientSession,
-    IFingerGuard::IFingerGuard, InitResponse::InitResponse, LockoutStatus::LockoutStatus,
-    PrepareAuthSessionResponse::PrepareAuthSessionResponse,
+    DevOptionsToken::DevOptionsToken, EnrollmentResult::EnrollmentResult,
+    FinishEnrollSessionResponse::FinishEnrollSessionResponse, HardwareAuthToken::HardwareAuthToken,
+    IClientSession::IClientSession, IFingerGuard::IFingerGuard, InitResponse::InitResponse,
+    LockoutStatus::LockoutStatus, PrepareAuthSessionResponse::PrepareAuthSessionResponse,
     PrepareEnrollSessionResponse::PrepareEnrollSessionResponse, SdcpClaim::SdcpClaim,
     SdcpClientSessionResponse::SdcpClientSessionResponse, SensorUserPair::SensorUserPair,
 };
@@ -405,6 +405,22 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         let _ = mem::take(&mut *sensor_session);
         Ok(())
     }
+
+    fn enable_dev_options(&self, nonce: crypto::Nonce) -> ServiceResult<DevOptionsToken> {
+        let device_boot_state = self.state.get_device_boot_state()?;
+        match device_boot_state {
+            VerifiedBootState::Unverified => {
+                let hmac = crypto::compute_hmac!(
+                    &self.sk,
+                    &nonce,
+                    &crypto::MessageSender::FingerGuard,
+                    &crypto::FpmcuOpType::EnableDevOptions
+                )?;
+                Ok(hmac.into())
+            }
+            VerifiedBootState::Verified => Err(ServiceError::StateUnavailable("unverified boot")),
+        }
+    }
 }
 
 impl<T: TrustyEnvironment> Interface for ClientSession<T> {}
@@ -455,6 +471,12 @@ impl<T: TrustyEnvironment> IClientSession for ClientSession<T> {
     }
     fn cancelSession(&self) -> binder::Result<()> {
         service_result_to_binder_result("cancelSession", Self::cancel_session(self))
+    }
+    fn enableDevOptions(&self, nonce: &[u8; 32]) -> binder::Result<DevOptionsToken> {
+        service_result_to_binder_result(
+            "enableDevOptions",
+            Self::enable_dev_options(self, nonce.into()),
+        )
     }
 }
 
@@ -1401,6 +1423,23 @@ mod test {
     fn test_cancel_session_always_ok() {
         let (_, _, _, client_session, _) = service_setup();
         client_session.cancelSession().unwrap();
+    }
+
+    #[test]
+    fn test_enable_dev_options() {
+        let (_, _, _, client_session, sk) = service_setup();
+        let nonce = rng::generate_random_buffer::<32>();
+        let token = client_session.enableDevOptions(&nonce).unwrap();
+        assert!(
+            crypto::compute_hmac!(
+                &sk,
+                &TestBlob(&nonce),
+                &TestBlob(b"finger_guard"),
+                &TestBlob(b"enable_dev_options")
+            )
+            .unwrap()
+                == token.mac.as_slice()
+        );
     }
 
     #[test]

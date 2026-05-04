@@ -26,6 +26,7 @@ MODULE_AIDL_FLAGS := \
 MODULE_AIDLS := \
 	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/AuthenticationResult.aidl \
 	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/ClientSessionResponse.aidl \
+	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/DevOptionsToken.aidl \
 	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/EnrollmentResult.aidl \
 	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/FinishEnrollSessionResponse.aidl \
 	$(LOCAL_DIR)/$(MODULE_AIDL_PACKAGE)/HardwareAuthToken.aidl \
