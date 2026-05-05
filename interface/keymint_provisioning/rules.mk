@@ -6,6 +6,7 @@ MODULE_AIDL_PACKAGE := android/desktop/security/keymint_provisioning
 
 MODULE_AIDL_LANGUAGE := rust
 
+MODULE_RUST_EDITION := 2021
 MODULE_CRATE_NAME := android_desktop_security_keymint_provisioning
 
 MODULE_AIDLS := \

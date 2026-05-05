@@ -6,6 +6,7 @@ MODULE_AIDL_PACKAGE := android/system/desktop/security/gsc
 
 MODULE_AIDL_LANGUAGE := rust
 
+MODULE_RUST_EDITION := 2021
 MODULE_CRATE_NAME := android_system_desktop_security_gsc
 
 MODULE_AIDL_FLAGS := --stability=vintf

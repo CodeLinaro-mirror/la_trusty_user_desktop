@@ -18,6 +18,7 @@ MODULE := $(LOCAL_DIR)
 
 MODULE_SRCS := $(LOCAL_DIR)/src/lib.rs
 
+MODULE_RUST_EDITION := 2021
 MODULE_CRATE_NAME := desktop_trusty_build_params
 
 include make/library.mk

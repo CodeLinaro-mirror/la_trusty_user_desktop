@@ -17,6 +17,7 @@ LOCAL_DIR := $(GET_LOCAL_DIR)
 MODULE := $(LOCAL_DIR)
 
 MODULE_AIDL_PACKAGE := android/desktop/security/pinweaver
+MODULE_RUST_EDITION := 2021
 MODULE_CRATE_NAME := android_desktop_security_pinweaver
 
 MODULE_AIDLS := \
