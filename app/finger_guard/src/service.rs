@@ -669,7 +669,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         let mut enrollment_challenges = lock_state!(self.state, enrollment_challenges);
         let ssi = SensorStateIndex::from(sensor_user_pair);
         let challenge = rng::generate_random_int!(i64);
-        let valid_until = self.state.trusty.clock().now()? + Duration::from_secs(60);
+        let valid_until = self.state.trusty.clock().now()? + Duration::from_mins(3);
         let ec = AuthTokenChallenge { ssi, challenge };
         enrollment_challenges.insert(ec, valid_until);
         Ok(challenge)
