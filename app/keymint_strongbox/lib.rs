@@ -368,10 +368,13 @@ impl<'s> Serialize<'s> for KMMessage {
 const GSC_TAG_MASK: u32 = 0xff00;
 const GSC_STRONGBOX_SUBSET_TAG: u32 = 0x500;
 const GSC_KEY_MAX_OPS_EXCEEDED: u32 = GSC_STRONGBOX_SUBSET_TAG + 0x38;
+const GSC_RKP_STATUS_INVALID_MAC: u32 = 0x5ca;
 
 fn error_from_tpm(error_code: u32) -> Error {
     if error_code == GSC_KEY_MAX_OPS_EXCEEDED {
         return km_err!(TooManyOperations, "too many operations");
+    } else if error_code == GSC_RKP_STATUS_INVALID_MAC {
+        return kmr_common::rpc_err!(InvalidMac, "invalid mac converted from 0x{error_code:X}");
     }
 
     // Check if it is a SBS error.
