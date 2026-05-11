@@ -645,6 +645,11 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         }
 
         let sdcp_params = self.state.sdcp_params.get_or_try_init(|| {
+            // Try to load any existing stored SDCP init params first.
+            if let Ok(sdcp_params) = self.state.trusty.load_sdcp_params() {
+                return Ok(sdcp_params);
+            }
+
             let device_public_key = crypto::P256Point::from(&sdcp_claim.devicePublicKey);
             // Save the device public key along with a new TPM seed out to storage.
             let sdcp_params =
