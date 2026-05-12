@@ -125,6 +125,82 @@ pub trait TrustyEnvironment: Send + Sync + 'static {
     fn save_user_id(&self, user_id: &SecureUserId, filename: &str) -> ServiceResult<()>;
 }
 
+// Wrapper that handles lazy loading of InitParams from Trusty.
+#[derive(Default)]
+struct TrustyInitParams {
+    params: OnceCell<InitParams>,
+}
+impl TrustyInitParams {
+    // Attempt to initialize the init params using the given initialization function. If the
+    // params have already been initialized (either in memory or offline) it will return a
+    // StateAlreadyExists error. Otherwise it will call the given function and return the
+    // results of that call.
+    fn try_init<R>(
+        &self,
+        trusty: &impl TrustyEnvironment,
+        f: impl FnOnce() -> ServiceResult<(InitParams, R)>,
+    ) -> ServiceResult<R> {
+        // If the init succeeds this will get overwritten with an Ok() result.
+        let mut result = Err(ServiceError::StateAlreadyExists("init_params"));
+        self.params.get_or_try_init(|| {
+            // Try to load any existing stored init params first. On success does not overwrite
+            // result since the params already exist.
+            if let Ok(init_params) = trusty.load_init_params() {
+                return Ok(init_params);
+            }
+            // Call the init function and save the result if it succeeds.
+            let (params, returnval) = f()?;
+            trusty.save_init_params(&params)?;
+            // If we get here we have saved a successful init, return the Ok() result.
+            result = Ok(returnval);
+            Ok(params)
+        })?;
+        result
+    }
+
+    // Get the init params, loading them if necessary. Returns failure only if loading the params
+    // from the environment fails.
+    fn get(&self, trusty: &impl TrustyEnvironment) -> ServiceResult<&InitParams> {
+        self.params.get_or_try_init(|| {
+            trusty.load_init_params().inspect_err(|e| info!("failed to load init_params: {e:?}"))
+        })
+    }
+}
+
+// Wrapper that handles lazy loading of SdcpParams from Trusty.
+#[derive(Default)]
+struct TrustySdcpParams {
+    params: OnceCell<SdcpParams>,
+}
+impl TrustySdcpParams {
+    // Attempt to load the params for a non-SDCP session. This will actually only fail if there
+    // are parameters to be loaded, as that indicates an SDCP session was established.
+    fn get_no_sdcp_session(&self, trusty: &impl TrustyEnvironment) -> ServiceResult<()> {
+        match self.params.get_or_try_init(|| trusty.load_sdcp_params()) {
+            Ok(_) => Err(ServiceError::StateAlreadyExists("sdcp_params")),
+            Err(_) => Ok(()),
+        }
+    }
+    // Attempt to load the params for an SDCP session using the given initialization function in
+    // the case where no session has yet been established.
+    fn get_sdcp_session(
+        &self,
+        trusty: &impl TrustyEnvironment,
+        f: impl FnOnce() -> ServiceResult<SdcpParams>,
+    ) -> ServiceResult<&SdcpParams> {
+        self.params.get_or_try_init(|| {
+            // Try to load any existing stored SDCP params first.
+            if let Ok(sdcp_params) = trusty.load_sdcp_params() {
+                return Ok(sdcp_params);
+            }
+            // Call the init function and save the result if it succeeds.
+            let params = f()?;
+            trusty.save_sdcp_params(&params)?;
+            Ok(params)
+        })
+    }
+}
+
 #[derive(Clone, PartialOrd, Ord, Eq, PartialEq)]
 /// Encapsulates a HardwareAuthToken's challenge associated with a SensorStateIndex.
 pub struct AuthTokenChallenge {
@@ -155,8 +231,8 @@ enum SensorSession {
 // Stores all of the state backing the service. This state is stored separately from the service
 // implementation itself so that it can be shared between multiple interfaces.
 struct ServiceState<T> {
-    init_params: OnceCell<InitParams>,
-    sdcp_params: OnceCell<SdcpParams>,
+    init_params: TrustyInitParams,
+    sdcp_params: TrustySdcpParams,
     auth_token_key: OnceCell<crypto::Key>,
     device_boot_state: OnceCell<VerifiedBootState>,
     enrollment_challenges: Mutex<BTreeMap<AuthTokenChallenge, Instant>>,
@@ -514,8 +590,8 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
     pub fn new(trusty: T) -> Self {
         Self {
             state: Arc::new(ServiceState {
-                init_params: OnceCell::new(),
-                sdcp_params: OnceCell::new(),
+                init_params: Default::default(),
+                sdcp_params: Default::default(),
                 auth_token_key: Default::default(),
                 device_boot_state: Default::default(),
                 enrollment_challenges: Default::default(),
@@ -526,41 +602,8 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         }
     }
 
-    fn get_init_params(&self) -> Option<&InitParams> {
-        self.state
-            .init_params
-            .get_or_try_init(|| {
-                self.state
-                    .trusty
-                    .load_init_params()
-                    .inspect_err(|e| info!("failed to load init_params: {e:?}"))
-            })
-            .ok()
-    }
-
-    fn get_sdcp_params(&self) -> Option<&SdcpParams> {
-        self.state
-            .sdcp_params
-            .get_or_try_init(|| {
-                self.state
-                    .trusty
-                    .load_sdcp_params()
-                    .inspect_err(|e| info!("failed to load sdcp_params: {e:?}"))
-            })
-            .ok()
-    }
-
     fn init_handshake(&self, client_public_key: crypto::P256Point) -> ServiceResult<InitResponse> {
-        // Fetch the existing init params, or generate a fresh set of them if none exist. The
-        // response will only be populated if the get_or_try_init does a new handshake.
-        let mut response = None;
-        self.state.init_params.get_or_try_init(|| {
-            // Try to load any existing stored init params first.
-            if let Ok(init_params) = self.state.trusty.load_init_params() {
-                // Note that we do not set `response` here because having pre-existing parameters
-                // is a success for initializing init_params, but a failure for init_handshake.
-                return Ok(init_params);
-            }
+        self.state.init_params.try_init(&self.state.trusty, || {
             // Generate a fresh public+private key pair.
             let server_private_key = crypto::ec_keygen().wrap_openssl_err("failed to ec keygen")?;
             let server_public_key = crypto::ec_public_key_serialization(&server_private_key)
@@ -568,14 +611,11 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             // Use our new server key to do a DH exchange with the client public key.
             let pk = crypto::perform_ecdh(server_private_key, &client_public_key)?;
             let mac = crypto::compute_hmac!(&pk, &HandshakeMessage)?;
-            // Save the newly generated PK along with a new TPM seed out to storage.
+            // Produce both the init params and the init response to return
             let init_params = InitParams { pk, tpm_seed: crypto::Secret::generate() };
-            self.state.trusty.save_init_params(&init_params)?;
-            // If we get here we have saved a new handshake, create the response to return.
-            response = Some(aidl::make_init_response(&server_public_key, &mac));
-            Ok(init_params)
-        })?;
-        response.ok_or(ServiceError::StateAlreadyExists("init_params"))
+            let init_response = aidl::make_init_response(&server_public_key, &mac);
+            Ok((init_params, init_response))
+        })
     }
 
     fn create_client_session(
@@ -583,13 +623,11 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         client_nonce: crypto::Nonce,
     ) -> ServiceResult<ClientSessionResponse> {
         // let client_nonce = crypto::Nonce::from(client_nonce);
-        let Some(init_params) = self.get_init_params() else {
+        let Ok(init_params) = self.state.init_params.get(&self.state.trusty) else {
             return Err(ServiceError::StateUnavailable("init_params"));
         };
         // Reject non-sdcp session creation if an SDCP session has been established.
-        if self.get_sdcp_params().is_some() {
-            return Err(ServiceError::StateAlreadyExists("sdcp_params"));
-        }
+        self.state.sdcp_params.get_no_sdcp_session(&self.state.trusty)?;
         let nonce = crypto::Nonce::generate();
         let new_sk = crypto::compute_hmac!(&init_params.pk, &client_nonce, &nonce)?;
         let iv = crypto::Iv::generate();
@@ -620,7 +658,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
     ) -> ServiceResult<SdcpClientSessionResponse> {
         // TODO(b/451630059): consider to pin firmware hash in SdcpParams so we don't need to
         // maintain an allowlist of possible firmware hash values.
-        if self.get_init_params().is_some() {
+        if self.state.init_params.get(&self.state.trusty).is_ok() {
             return Err(ServiceError::StateAlreadyExists("init_params"));
         }
         let device_boot_state = self.state.get_device_boot_state()?;
@@ -644,17 +682,10 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
             return Err(ServiceError::InvalidArg("sdcp firmware signature"));
         }
 
-        let sdcp_params = self.state.sdcp_params.get_or_try_init(|| {
-            // Try to load any existing stored SDCP init params first.
-            if let Ok(sdcp_params) = self.state.trusty.load_sdcp_params() {
-                return Ok(sdcp_params);
-            }
-
+        let sdcp_params = self.state.sdcp_params.get_sdcp_session(&self.state.trusty, || {
             let device_public_key = crypto::P256Point::from(&sdcp_claim.devicePublicKey);
-            // Save the device public key along with a new TPM seed out to storage.
             let sdcp_params =
                 SdcpParams { device_public_key, tpm_seed: crypto::Secret::generate() };
-            self.state.trusty.save_sdcp_params(&sdcp_params)?;
             Ok(sdcp_params)
         })?;
         if sdcp_params.device_public_key != &sdcp_claim.devicePublicKey {
