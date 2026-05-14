@@ -42,6 +42,8 @@ enum SerialNumberRetrievalError {
   SERIAL_NUMBER_RETRIEVAL_ERROR_ADID_SOURCE_UNRECOGNIZED = 3;
   // The ADID is not a valid Lenovo ADID.
   SERIAL_NUMBER_RETRIEVAL_ERROR_LENOVO_ADID_FORMAT_INCORRECT = 4;
+  // The ADID was not provided or unable to be validated.
+  SERIAL_NUMBER_RETRIEVAL_ERROR_ADID_UNAVAILABLE = 5;
 }
 
 message AndroidProductDataInfo {
