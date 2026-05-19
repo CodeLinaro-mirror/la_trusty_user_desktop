@@ -65,7 +65,6 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
     // Device id workarounds for mis-provisioned GSCs to fix attestation. We can't fix this on the
     // GSC side since they're programmed into a write once info page. So, we use this as a very
     // temporary solution for test devices.
-    #[allow(clippy::single_match)]
     match (ids.device.as_slice(), ids.manufacturer.as_slice(), ids.model.as_slice()) {
         // lapis EVT devices
         (b"lapis", b"Asus", b"CX9406CAA") => {
@@ -79,6 +78,10 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
         // ruby devices
         (b"ruby", b"Lenovo", b"Lenovo 15IPH12") => {
             ids.model = b"Lenovo Googlebook 15".to_vec();
+        }
+        // quartz devices
+        (b"quartz", b"HP", b"quartz") => {
+            ids.model = b"HP Googlebook 14 inch".to_vec();
         }
         _ => {}
     }
