@@ -593,4 +593,56 @@ mod test {
             .expect("failed to convert buf type");
         ported_gsc_buffer_validation(view);
     }
+
+    #[test]
+    fn test_characteristics_from_key_blob() {
+        // Construct a fake key_blob containing:
+        // 1. Strongbox characteristics (non-empty)
+        // 2. Keystore characteristics (empty)
+        let mut keyblob = Vec::<u8>::new();
+
+        // Place a placeholder word at the front for total body words.
+        keyblob.extend(0u32.as_bytes());
+
+        // HW Params (non-empty)
+        let hw_params = vec![KeyParam::Algorithm(Algorithm::Ec)];
+        let hw_len_bytes = expected_size(&hw_params);
+        let hw_len_words = hw_len_bytes / WORD_SIZE;
+        let mut hw_buf = vec![0u8; hw_len_bytes];
+        serialize_key_params_checked(&mut hw_buf, &hw_params).unwrap();
+
+        keyblob.extend((SecurityLevel::Strongbox as u32).as_bytes());
+        keyblob.extend((hw_len_words as u32).as_bytes());
+        keyblob.extend(hw_buf);
+
+        // SW Params (empty)
+        let sw_params = vec![];
+        let sw_len_bytes = expected_size(&sw_params);
+        let sw_len_words = sw_len_bytes / WORD_SIZE;
+        let mut sw_buf = vec![0u8; sw_len_bytes];
+        serialize_key_params_checked(&mut sw_buf, &sw_params).unwrap();
+
+        keyblob.extend((SecurityLevel::Keystore as u32).as_bytes());
+        keyblob.extend((sw_len_words as u32).as_bytes());
+        keyblob.extend(sw_buf);
+
+        // Calculate body words count and satisfy the minimum 12-word validation.
+        let actual_words = (keyblob.len() - WORD_SIZE) / WORD_SIZE;
+        let total_words = std::cmp::max(12, actual_words);
+        let padding_words = total_words - actual_words;
+
+        // Pad the remaining space with zero bytes
+        keyblob.extend(vec![0u8; padding_words * WORD_SIZE]);
+
+        // Prepend/patch the total body word count (excluding the length word itself)
+        let (total_words_slice, _) = keyblob.split_at_mut_checked(WORD_SIZE).unwrap();
+        total_words_slice.copy_from_slice((total_words as u32).as_bytes());
+
+        let chars = characteristics_from_key_blob(&keyblob).unwrap();
+
+        // Keystore is empty, so it should be discarded
+        assert_eq!(chars.len(), 1);
+        assert_eq!(chars[0].security_level, SecurityLevel::Strongbox);
+        assert_eq!(chars[0].authorizations.len(), 1);
+    }
 }
