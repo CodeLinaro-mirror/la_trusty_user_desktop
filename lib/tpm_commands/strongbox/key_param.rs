@@ -16,7 +16,7 @@
 
 //! Structs and items that define TPM communications with the GSC
 
-use kmr_common::{km_err, Error};
+use kmr_common::{Error, km_err};
 use kmr_wire::keymint::*;
 use kmr_wire::*;
 use std::any::type_name;
@@ -221,11 +221,7 @@ pub fn serialize_key_params_checked<'a>(
     out: &'a mut [u8],
     params: &[KeyParam],
 ) -> Option<&'a mut [u8]> {
-    if out.len() < expected_size(params) {
-        None
-    } else {
-        Some(serialize_key_params(out, params))
-    }
+    if out.len() < expected_size(params) { None } else { Some(serialize_key_params(out, params)) }
 }
 
 fn parse_tag(tag_word: u32) -> Result<(Tag, TagType, usize), Error> {
@@ -432,6 +428,8 @@ pub fn characteristics_from_key_blob(key_blob: &[u8]) -> Result<Vec<KeyCharacter
         ret.push(hw_tags);
         ret.push(sw_tags);
     }
+    // Remove any levels that have empty authorization lists.
+    ret.retain(|level| !level.authorizations.is_empty());
 
     Ok(ret)
 }
