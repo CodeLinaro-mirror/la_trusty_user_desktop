@@ -16,8 +16,8 @@
 
 //! Logic to provision device ids from the GSC directly
 
-use gsc_svc_client::tpm_commands::get_device_ids::Subcommand;
 use gsc_svc_client::GscServiceClient;
+use gsc_svc_client::tpm_commands::get_device_ids::Subcommand;
 use kmr_wire::legacy::SetAttestationIdsRequest;
 use log::error;
 use tipc::TipcError;
@@ -75,6 +75,10 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
         // sapphire EVT devices
         (b"sapphire", b"Lenovo", b"DUET CB 13M96P11") => {
             ids.model = b"DUET 13M9611".to_vec();
+        }
+        // ruby devices
+        (b"ruby", b"Lenovo", b"Lenovo 15IPH12") => {
+            ids.model = b"Lenovo Googlebook 15".to_vec();
         }
         _ => {}
     }
