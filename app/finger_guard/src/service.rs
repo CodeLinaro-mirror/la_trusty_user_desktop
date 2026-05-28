@@ -1642,6 +1642,62 @@ mod test {
     }
 
     #[test]
+    fn test_prepare_after_reset_auth_session_timeout() {
+        // Setup: prepare and finish an enroll session, prepare an auth session then  advance the clock
+        // by the default timeout window.
+        let (simulated_clock, service, auth_token_key, client_session, sk) = service_setup();
+        let sup = SensorUserPair { sensorId: 1, userId: 1 };
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::FINGERPRINT,
+            Instant::from_nanos(0),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        let nonce = rng::generate_random_buffer::<32>();
+        let _ = client_session.prepareEnrollSession(&sup, &hat, &nonce).unwrap();
+        let nonce = rng::generate_random_buffer::<32>();
+        let enrollment_result = EnrollmentResult { enrolled: true };
+        let _ = client_session.finishEnrollSession(&sup, &enrollment_result, &nonce).unwrap();
+        let challenge = 0xc4a11e49e_i64;
+        let nonce = rng::generate_random_buffer::<32>();
+        let prepare_resp = client_session.prepareAuthSession(&sup, challenge, &nonce).unwrap();
+        simulated_clock.advance_time(lockout::DEFAULT_AUTH_TIMEOUT_WINDOW);
+
+        // Test: Even with the positive auth result, finish_auth_session should fail due to the timeout.
+        let hmac = crypto::compute_hmac!(
+            &sk,
+            &TestBlob(&prepare_resp.nonce),
+            &TestBlob(&sup.userId.to_le_bytes()),
+            &TestBlob(b"fpmcuauth")
+        )
+        .unwrap();
+        let auth_result = AuthenticationResult::from(hmac);
+        assert!(client_session.finishAuthSession(&sup, &auth_result).is_err());
+
+        // Test: prepare_auth_session should fail due to the timeout.
+        let nonce = rng::generate_random_buffer::<32>();
+        assert!(client_session.prepareAuthSession(&sup, challenge, &nonce).is_err());
+
+        // Test: reset the timeout by a valid password HAT.
+        let hat = UnsignedHat::new(
+            service.generate_challenge(&sup).unwrap(),
+            SecureUserId::from(0x1337BEEF_i64),
+            AuthenticatorId::generate_random(),
+            AuthenticatorType::PASSWORD,
+            simulated_clock.now().unwrap(),
+        );
+        let hat = hat.sign(&auth_token_key).unwrap();
+        service.reset_lockout(&sup, &hat).unwrap();
+
+        // Test: prepare_auth_session should succeed after the timeout.
+        let nonce = rng::generate_random_buffer::<32>();
+        let _ = client_session.prepareAuthSession(&sup, challenge, &nonce).unwrap();
+        client_session.cancelSession().unwrap();
+    }
+
+    #[test]
     fn test_get_lockout_status_default_to_permanent_lockout() {
         let (_, service, _, _, _) = service_setup();
         let sup = SensorUserPair { sensorId: 1, userId: 1 };
