@@ -354,12 +354,13 @@ impl<T: TrustyEnvironment> ClientSession<T> {
     ) -> ServiceResult<FinishEnrollSessionResponse> {
         let (mut sensor_session, mut auth_rate_limiters) =
             lock_state!(self, sensor_session; self.state, auth_rate_limiters);
+        // Close the session.
         if !matches!(*sensor_session, SensorSession::Enroll) {
             return Err(ServiceError::StateUnavailable("ongoing enroll session"));
         };
-        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
-        // Close the session.
         let _ = mem::take(&mut *sensor_session);
+
+        let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
         // If the enrollment succeeds, compute a sensor message mac with |sensor_challenge|.
         // Otherwise, return an empty response.
         if result.enrolled {
@@ -422,9 +423,12 @@ impl<T: TrustyEnvironment> ClientSession<T> {
     ) -> ServiceResult<HardwareAuthToken> {
         let (mut sensor_session, mut auth_rate_limiters) =
             lock_state!(self, sensor_session; self.state, auth_rate_limiters);
+        // Close the session.
         if !matches!(*sensor_session, SensorSession::Auth { .. }) {
             return Err(ServiceError::StateUnavailable("no ongoing auth session"));
         }
+        let session = mem::take(&mut *sensor_session);
+
         let sensor_state_index = SensorStateIndex::from(sensor_user_pair);
         let arl = auth_rate_limiters
             .get_mut(&sensor_state_index)
@@ -432,8 +436,6 @@ impl<T: TrustyEnvironment> ClientSession<T> {
         // If the attempt is not rate limited, the current attempt count is returned and
         // ignored for now.
         let _ = arl.increment_attempt_counter().wrap_lockout_status_err()?;
-        // Close the session.
-        let session = mem::take(&mut *sensor_session);
         let SensorSession::Auth { ref nonce, challenge } = session else {
             return Err(ServiceError::StateUnavailable("no ongoing auth session"));
         };
