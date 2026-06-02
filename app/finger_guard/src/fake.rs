@@ -18,7 +18,9 @@
 use crate::crypto::Key;
 use crate::error::{ServiceError, ServiceResult};
 use crate::identifiers::{AuthenticatorId, SecureUserId};
-use crate::service::{InitParams, SdcpParams, TrustyEnvironment, VerifiedBootState};
+use crate::service::{
+    FileBasedSingleton, InitParams, SdcpParams, TrustyEnvironment, VerifiedBootState,
+};
 use crate::time::{Clock, Instant};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -97,7 +99,7 @@ impl SimulatedTrusty {
         let files = self.files.lock().unwrap();
         match files.get(filename) {
             Some(bytes) => Ok(T::read_from_bytes(bytes).unwrap()),
-            _ => Err(ServiceError::TrustyFile(
+            _ => Err(ServiceError::TrustyFileOpen(
                 "not found",
                 filename.to_owned(),
                 Box::new("not found"),
@@ -126,6 +128,76 @@ impl TrustyEnvironment for SimulatedTrusty {
     fn get_device_boot_state(&self) -> ServiceResult<VerifiedBootState> {
         let device_boot_state = self.device_boot_state.lock().unwrap();
         Ok(device_boot_state.clone())
+    }
+    fn load_init_params(&self) -> ServiceResult<InitParams> {
+        self.load_bytes::<InitParams>(InitParams::FILE_NAME)
+    }
+    fn save_init_params(&self, init_params: &InitParams) -> ServiceResult<()> {
+        self.save_bytes(init_params, InitParams::FILE_NAME)
+    }
+    fn load_sdcp_params(&self) -> ServiceResult<SdcpParams> {
+        self.load_bytes::<SdcpParams>(SdcpParams::FILE_NAME)
+    }
+    fn save_sdcp_params(&self, sdcp_params: &SdcpParams) -> ServiceResult<()> {
+        self.save_bytes(sdcp_params, SdcpParams::FILE_NAME)
+    }
+    fn load_authenticator_id(&self, filename: &str) -> ServiceResult<AuthenticatorId> {
+        self.load_bytes::<AuthenticatorId>(filename)
+    }
+    fn save_authenticator_id(
+        &self,
+        auth_id: &AuthenticatorId,
+        filename: &str,
+    ) -> ServiceResult<()> {
+        self.save_bytes(auth_id, filename)
+    }
+    fn load_user_id(&self, filename: &str) -> ServiceResult<SecureUserId> {
+        self.load_bytes::<SecureUserId>(filename)
+    }
+    fn save_user_id(&self, user_id: &SecureUserId, filename: &str) -> ServiceResult<()> {
+        self.save_bytes(user_id, filename)
+    }
+}
+
+/// A fake trusty environment that simulates a bad storage device.
+///
+/// It behaves like `SimulatedTrusty` except that it returns a `TrustyFileRw` error
+/// when attempting to load any file if it exists.
+pub struct FaultyReadTrusty {
+    simulated_trusty: SimulatedTrusty,
+}
+
+impl FaultyReadTrusty {
+    /// Create a new simulated bad trusty environment.
+    pub fn new() -> Self {
+        Self { simulated_trusty: SimulatedTrusty::new() }
+    }
+
+    fn load_bytes<T: FromBytes>(&self, filename: &str) -> ServiceResult<T> {
+        self.simulated_trusty.load_bytes::<T>(filename).and(Err(ServiceError::TrustyFileRw(
+            "read failed",
+            filename.to_owned(),
+            Box::new("faulty read trusty"),
+        )))
+    }
+    fn save_bytes<T: IntoBytes + Immutable>(
+        &self,
+        object: &T,
+        filename: &str,
+    ) -> ServiceResult<()> {
+        self.simulated_trusty.save_bytes(object, filename)
+    }
+}
+
+impl TrustyEnvironment for FaultyReadTrusty {
+    fn clock(&self) -> &'static dyn Clock {
+        self.simulated_trusty.clock
+    }
+    fn get_auth_token_key(&self) -> ServiceResult<Key> {
+        self.simulated_trusty.get_auth_token_key()
+    }
+    fn get_device_boot_state(&self) -> ServiceResult<VerifiedBootState> {
+        self.simulated_trusty.get_device_boot_state()
     }
     fn load_init_params(&self) -> ServiceResult<InitParams> {
         self.load_bytes::<InitParams>(InitParams::FILE_NAME)

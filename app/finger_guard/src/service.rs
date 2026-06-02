@@ -52,9 +52,19 @@ pub struct InitParams {
     pk: crypto::Key,
     tpm_seed: crypto::Secret,
 }
-impl InitParams {
+/// A trait for singleton types that should persist to a unique file.
+pub trait FileBasedSingleton {
+    /// The name of the file where the type should be stored.
+    const FILE_NAME: &'static str;
+}
+
+impl FileBasedSingleton for InitParams {
     /// The name of the file where init parameters should be stored.
-    pub const FILE_NAME: &str = "finger_guard_init_params";
+    const FILE_NAME: &'static str = "finger_guard_init_params";
+}
+
+impl FileBasedSingleton for &InitParams {
+    const FILE_NAME: &'static str = "finger_guard_init_params";
 }
 
 #[derive(FromBytes, IntoBytes, Immutable)]
@@ -65,9 +75,12 @@ pub struct SdcpParams {
     device_public_key: crypto::P256Point,
     tpm_seed: crypto::Secret,
 }
-impl SdcpParams {
+impl FileBasedSingleton for SdcpParams {
     /// The name of the file where SDCP parameters should be stored.
-    pub const FILE_NAME: &str = "finger_guard_sdcp_params";
+    const FILE_NAME: &'static str = "finger_guard_sdcp_params";
+}
+impl FileBasedSingleton for &SdcpParams {
+    const FILE_NAME: &'static str = "finger_guard_sdcp_params";
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -125,6 +138,21 @@ pub trait TrustyEnvironment: Send + Sync + 'static {
     fn save_user_id(&self, user_id: &SecureUserId, filename: &str) -> ServiceResult<()>;
 }
 
+// Ensures the file corresponding to T doesn't exist in the storage layer:
+// If the file does exist, either T will be successfully loaded or the error is a read error rather
+// than file open error.
+// Useful when ensuring that the existences of InitParams and SdcpParams are mutually exclusive.
+fn ensure_file_not_exists<T: FileBasedSingleton>(
+    load_result: ServiceResult<T>,
+) -> ServiceResult<()> {
+    match load_result {
+        Ok(_) | Err(ServiceError::TrustyFileRw(..)) => {
+            Err(ServiceError::StateAlreadyExists(T::FILE_NAME))
+        }
+        Err(_) => Ok(()),
+    }
+}
+
 // Wrapper that handles lazy loading of InitParams from Trusty.
 #[derive(Default)]
 struct TrustyInitParams {
@@ -141,13 +169,11 @@ impl TrustyInitParams {
         f: impl FnOnce() -> ServiceResult<(InitParams, R)>,
     ) -> ServiceResult<R> {
         // If the init succeeds this will get overwritten with an Ok() result.
-        let mut result = Err(ServiceError::StateAlreadyExists("init_params"));
+        let mut result = Err(ServiceError::StateAlreadyExists(InitParams::FILE_NAME));
         self.params.get_or_try_init(|| {
-            // Try to load any existing stored init params first. On success does not overwrite
-            // result since the params already exist.
-            if let Ok(init_params) = trusty.load_init_params() {
-                return Ok(init_params);
-            }
+            // Try to load any existing stored init params first and throw error if the loading
+            // succeeds, or if file exists but read failed.
+            ensure_file_not_exists(trusty.load_init_params())?;
             // Call the init function and save the result if it succeeds.
             let (params, returnval) = f()?;
             trusty.save_init_params(&params)?;
@@ -176,10 +202,9 @@ impl TrustySdcpParams {
     // Attempt to load the params for a non-SDCP session. This will actually only fail if there
     // are parameters to be loaded, as that indicates an SDCP session was established.
     fn get_no_sdcp_session(&self, trusty: &impl TrustyEnvironment) -> ServiceResult<()> {
-        match self.params.get_or_try_init(|| trusty.load_sdcp_params()) {
-            Ok(_) => Err(ServiceError::StateAlreadyExists("sdcp_params")),
-            Err(_) => Ok(()),
-        }
+        ensure_file_not_exists(self.params.get_or_try_init(|| {
+            trusty.load_sdcp_params().inspect_err(|e| info!("failed to load sdcp_params: {e:?}"))
+        }))
     }
     // Attempt to load the params for an SDCP session using the given initialization function in
     // the case where no session has yet been established.
@@ -624,7 +649,6 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         &self,
         client_nonce: crypto::Nonce,
     ) -> ServiceResult<ClientSessionResponse> {
-        // let client_nonce = crypto::Nonce::from(client_nonce);
         let Ok(init_params) = self.state.init_params.get(&self.state.trusty) else {
             return Err(ServiceError::StateUnavailable("init_params"));
         };
@@ -660,9 +684,7 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
     ) -> ServiceResult<SdcpClientSessionResponse> {
         // TODO(b/451630059): consider to pin firmware hash in SdcpParams so we don't need to
         // maintain an allowlist of possible firmware hash values.
-        if self.state.init_params.get(&self.state.trusty).is_ok() {
-            return Err(ServiceError::StateAlreadyExists("init_params"));
-        }
+        ensure_file_not_exists(self.state.init_params.get(&self.state.trusty))?;
         let device_boot_state = self.state.get_device_boot_state()?;
         let model_key = crypto::P256Point::from(&sdcp_claim.modelPublicKey);
         let model_key_sig = crypto::P256Sig::from(&sdcp_claim.modelKeySignature);
@@ -957,11 +979,11 @@ impl<T: TrustyEnvironment> IFingerGuard for FingerGuardService<T> {
 
 #[cfg(test)]
 mod test {
-    use super::{FingerGuardService, SdcpContext, SdcpHashHeader};
+    use super::{FileBasedSingleton, FingerGuardService, SdcpContext, SdcpHashHeader, SdcpParams};
     use crate::aidl;
     use crate::crypto;
     use crate::error::ServiceResult;
-    use crate::fake::{SimulatedClock, SimulatedTrusty};
+    use crate::fake::{FaultyReadTrusty, SimulatedClock, SimulatedTrusty};
     use crate::hat::{AuthenticatorType, UnsignedHat};
     use crate::identifiers::{AuthenticatorId, SecureUserId};
     use crate::lockout;
@@ -1984,6 +2006,67 @@ mod test {
         let _ = service.init_handshake(device_public_key).unwrap();
         let client_nonce_bytes = rng::generate_random_buffer::<32>();
         assert!(service.create_client_session((&client_nonce_bytes).into()).is_err());
+    }
+
+    #[test]
+    fn test_sdcp_session_stickiness_faulty_read_trusty() {
+        let trusty = FaultyReadTrusty::new();
+
+        // Pre-populate sdcp_params in trusty disk.
+        let sdcp_params = SdcpParams {
+            device_public_key: crypto::P256Point::from(&[0; 65]),
+            tpm_seed: crypto::Secret::generate(),
+        };
+        trusty.save_sdcp_params(&sdcp_params).unwrap();
+        let service = FingerGuardService::new(trusty);
+
+        // Populate init_params in memory by running handshake.
+        let device_private_key = crypto::ec_keygen().unwrap();
+        let device_public_key = crypto::ec_public_key_serialization(&device_private_key).unwrap();
+        let _ = service.init_handshake(device_public_key).unwrap();
+
+        // Try going through non-SDCP session creation.
+        let client_nonce_bytes = rng::generate_random_buffer::<32>();
+        let err = service.create_client_session((&client_nonce_bytes).into()).unwrap_err();
+        assert!(matches!(err, super::ServiceError::StateAlreadyExists(SdcpParams::FILE_NAME)));
+    }
+
+    #[test]
+    fn test_non_sdcp_session_stickiness_faulty_read_trusty() {
+        let trusty = FaultyReadTrusty::new();
+
+        // Pre-populate init_params in trusty disk.
+        let init_params = InitParams {
+            pk: crypto::Key::read_from_bytes(&[0; 32]).unwrap(),
+            tpm_seed: crypto::Secret::generate(),
+        };
+        trusty.save_init_params(&init_params).unwrap();
+        let service = FingerGuardService::new(trusty);
+
+        // Try going through SDCP session creation.
+        let sdcp_client_state = SdcpClientState::new();
+        let (sdcp_claim, _) = sdcp_client_state.generate_sdcp_claim();
+        let err = service.create_sdcp_client_session(&sdcp_claim).unwrap_err();
+        assert!(matches!(err, super::ServiceError::StateAlreadyExists(InitParams::FILE_NAME)));
+    }
+
+    #[test]
+    fn test_redo_init_handshake_faulty_read_trusty() {
+        let trusty = FaultyReadTrusty::new();
+
+        // Pre-populate init_params in trusty disk.
+        let init_params = InitParams {
+            pk: crypto::Key::read_from_bytes(&[0; 32]).unwrap(),
+            tpm_seed: crypto::Secret::generate(),
+        };
+        trusty.save_init_params(&init_params).unwrap();
+        let service = FingerGuardService::new(trusty);
+
+        // Try going through init_handshake.
+        let device_private_key = crypto::ec_keygen().unwrap();
+        let device_public_key = crypto::ec_public_key_serialization(&device_private_key).unwrap();
+        let err = service.init_handshake(device_public_key).unwrap_err();
+        assert!(matches!(err, super::ServiceError::StateAlreadyExists(InitParams::FILE_NAME)));
     }
 
     #[test]

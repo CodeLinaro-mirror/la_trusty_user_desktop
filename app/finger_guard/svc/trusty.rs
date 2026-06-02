@@ -22,19 +22,21 @@ use crate::storage::{PersistedState, SingleFileState};
 use finger_guard::crypto;
 use finger_guard::error::ServiceResult;
 use finger_guard::identifiers::{AuthenticatorId, SecureUserId};
-use finger_guard::service::{InitParams, SdcpParams, TrustyEnvironment, VerifiedBootState};
+use finger_guard::service::{
+    FileBasedSingleton, InitParams, SdcpParams, TrustyEnvironment, VerifiedBootState,
+};
 use finger_guard::time::Clock;
 
 // Init params are persisted to a single fixed file.
 impl PersistedState for InitParams {}
 impl SingleFileState for InitParams {
-    const FILE_NAME: &str = InitParams::FILE_NAME;
+    const FILE_NAME: &str = <InitParams as FileBasedSingleton>::FILE_NAME;
 }
 
 // Sdcp params are persisted to a single fixed file
 impl PersistedState for SdcpParams {}
 impl SingleFileState for SdcpParams {
-    const FILE_NAME: &str = SdcpParams::FILE_NAME;
+    const FILE_NAME: &str = <SdcpParams as FileBasedSingleton>::FILE_NAME;
 }
 
 // These identifier types support persistence to arbitrary files.
