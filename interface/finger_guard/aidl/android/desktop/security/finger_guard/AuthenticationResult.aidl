@@ -19,6 +19,7 @@ package android.desktop.security.finger_guard;
 /**
  * AuthenticationResult represents an attested authentication result.
  */
+@VintfStability
 parcelable AuthenticationResult {
     boolean authenticated;
     /**
@@ -34,7 +35,5 @@ parcelable AuthenticationResult {
      *
      * If authenticated = false: the MAC is empty.
      */
-    byte[] mac;
+    byte[32] mac;
 }
-
-

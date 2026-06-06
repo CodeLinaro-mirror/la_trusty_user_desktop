@@ -1,16 +1,34 @@
 aidl_interface {
     name: "android.system.desktop.security.gsc",
     owner: "google",
-    unstable: true,
     srcs: ["android/system/desktop/security/gsc/IGsc.aidl"],
-    frozen: false,
+    frozen: true,
+    stability: "vintf",
+    vendor_available: true,
     backend: {
         rust: {
             enabled: true,
+            min_sdk_version: "34",
             apex_available: [
                 "//apex_available:platform",
                 "com.android.virt",
+                "com.google.android.widevine",
+            ],
+        },
+        ndk: {
+            enabled: true,
+            min_sdk_version: "34",
+            apex_available: [
+                "//apex_available:platform",
+                "com.google.android.widevine",
             ],
         },
     },
+    versions_with_info: [
+        {
+            version: "1",
+            imports: [],
+        },
+    ],
+
 }

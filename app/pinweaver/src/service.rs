@@ -1,5 +1,5 @@
 use binder::Interface;
-use log::{error, warn};
+use log::{error, info, warn};
 use openssl::{
     rand::rand_bytes,
     symm::{decrypt_aead, encrypt_aead, Cipher},
@@ -27,10 +27,7 @@ use std::{
     collections::BTreeMap as Map,
     ffi::CStr,
     ops::{Deref, DerefMut},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
+    sync::Arc,
 };
 use tipc::TipcError;
 use tpm_commands::pinweaver::{
@@ -46,8 +43,6 @@ use zerocopy::{IntoBytes, LittleEndian, U64};
 
 const DEFAULT_TREE_HEIGHT: u8 = 6u8;
 const DEFAULT_TREE_BITS_PER_LEVEL: u8 = 2u8;
-
-static RECONCILED: AtomicBool = AtomicBool::new(false);
 
 pub(crate) mod api_to_gsc {
     use super::*;
@@ -146,7 +141,7 @@ pub(crate) mod binder_error {
     use binder::{ExceptionCode, Status};
     use pinweaver_api::aidl::IPinWeaver::{
         ERROR_AUTH_FAILED, ERROR_GSC, ERROR_LEAF_EXISTS, ERROR_LEAF_NOT_FOUND,
-        ERROR_LOWENT_AUTH_FAILED, ERROR_PINWEAVER,
+        ERROR_LOWENT_AUTH_FAILED, ERROR_NOT_READY, ERROR_PINWEAVER,
     };
 
     pub fn gsc() -> Status {
@@ -180,8 +175,16 @@ pub(crate) mod binder_error {
         Status::new_service_specific_error(ERROR_AUTH_FAILED, Some(c"auth failed"))
     }
 
-    pub fn from_tipc(_err: TipcError) -> Status {
-        pinweaver(c"tipc error")
+    pub fn not_ready() -> Status {
+        Status::new_service_specific_error(ERROR_NOT_READY, Some(c"not ready"))
+    }
+
+    pub fn from_tipc(err: TipcError) -> Status {
+        if matches!(err, TipcError::SystemError(trusty_sys::Error::NotReady)) {
+            not_ready()
+        } else {
+            pinweaver(c"tipc error")
+        }
     }
 
     pub fn unsupported_operation() -> Status {
@@ -207,20 +210,10 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
         Self { storage, gsc }
     }
 
-    pub fn reconcile_once(&self) -> binder::Result<()> {
-        if !RECONCILED.load(Ordering::Acquire) {
-            self.reconcile()?;
-        }
-        Ok(())
-    }
-
     pub fn reconcile_storage_with_gsc(&self) -> binder::Result<bool> {
         // Get storage root
-        let resp = self
-            .storage
-            .request(&StorageRequest::GetStatus)
-            .map_err(binder_error::from_tipc)
-            .expect("failed to comminicate with pinweaverstoraged");
+        let resp =
+            self.storage.request(&StorageRequest::GetStatus).map_err(binder_error::from_tipc)?;
         let storage_root =
             if let StorageResponse::GetStatus(GetStatusResponse { root_hash, .. }) = resp {
                 root_hash
@@ -231,7 +224,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
 
         // Get GSC root
         let (gsc_root, _) = self.gsc.sys_info().map_err(|err| {
-            error!("gsc.sys_info() failed: {:?}", err);
+            error!("gsc.sys_info() failed: {err:?}");
             binder_error::gsc()
         })?;
         if storage_root.0 == gsc_root.0 {
@@ -242,7 +235,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
         // Get the GSC log.
         let mut buffer = Vec::new();
         let entries = self.gsc.get_log(Some(Hash(storage_root.0)), &mut buffer).map_err(|err| {
-            error!("gsc.get_log() failed: {:?}", err);
+            error!("gsc.get_log() failed: {err:?}");
             binder_error::gsc()
         })?;
 
@@ -305,11 +298,17 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
         // If there are leaves to remove skip the root check since, self.remove_leaf(..) will only
         // succeed if the storage and gsc roots are in sync after the operation.
         if to_remove.is_empty() {
-            return Ok(new_root.0 == gsc_root.0);
+            if new_root.0 != gsc_root.0 {
+                return Ok(false);
+            }
+        } else {
+            // For now there should only be at most one leaf to remove.
+            warn!("GSC and storage out of sync; removing {} leaf", to_remove.len());
+            for leaf_id in to_remove.into_values() {
+                self.remove_leaf(leaf_id)?;
+            }
         }
-        for leaf_id in to_remove.into_values() {
-            self.remove_leaf(leaf_id)?;
-        }
+        info!("log replay successful");
         Ok(true)
     }
 
@@ -382,7 +381,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
                 &mut buffer,
             )
             .map_err(|err| {
-                error!("gsc log replay failed: {:?}", err);
+                error!("gsc log replay failed: {err:?}");
                 binder_error::gsc()
             })?;
 
@@ -416,13 +415,13 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
 
         let mut key = Secret([0u8; 32]);
         rand_bytes(&mut key.0).map_err(|err| {
-            error!("failed to generate key: {:?}", err);
+            error!("failed to generate key: {err:?}");
             binder_error::pinweaver(c"failed to generate key")
         })?;
 
         let mut iv = LargeSecretIv([0u8; 12]);
         rand_bytes(&mut iv.0).map_err(|err| {
-            error!("failed to generate iv: {:?}", err);
+            error!("failed to generate iv: {err:?}");
             binder_error::pinweaver(c"failed to generate iv")
         })?;
 
@@ -439,7 +438,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
                 auth_tag.0.deref_mut().as_mut(),
             )
             .map_err(|err| {
-                error!("failed to encrypt large secret: {:?}", err);
+                error!("failed to encrypt large secret: {err:?}");
                 binder_error::pinweaver(c"failed to generate key")
             })?,
         );
@@ -461,7 +460,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
             large_secret_info.auth_tag.0.as_bytes(),
         )
         .map_err(|err| {
-            error!("failed to encrypt large secret: {:?}", err);
+            error!("failed to encrypt large secret: {err:?}");
             binder_error::pinweaver(c"failed to generate key")
         })
     }
@@ -475,7 +474,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
                 height: DEFAULT_TREE_HEIGHT,
             })
             .map_err(|err| {
-                error!("gsc reset tree failed: {:?}", err);
+                error!("gsc reset tree failed: {err:?}");
                 binder_error::gsc()
             })?;
 
@@ -489,7 +488,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
                 },
             }))
             .map_err(|err| {
-                error!("storage reset tree failed: {:?}", err);
+                error!("storage reset tree failed: {err:?}");
                 binder_error::from_tipc(err)
             })?;
         if let StorageResponse::ResetTree(resp) = ret {
@@ -501,7 +500,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
                 Err(binder_error::pinweaver(c"reset_tree: unexpected response"))
             }
         } else {
-            error!("reset_tree: got unexpected response: {:?}", ret);
+            error!("reset_tree: got unexpected response: {ret:?}");
             Err(binder_error::pinweaver(c"reset_tree: unexpected response"))
         }
     }
@@ -530,7 +529,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
                 gsc_path_hashes.as_slice(),
             )
             .map_err(|err| {
-                error!("gsc remove leaf failed: {:?}", err);
+                error!("gsc remove leaf failed: {err:?}");
                 binder_error::gsc()
             })?;
 
@@ -581,7 +580,7 @@ impl<Deps: PinWeaverServiceDeps> PinWeaverService<Deps> {
                 gsc_path_hashes.as_slice(),
             )
             .map_err(|err| {
-                error!("gsc remove leaf failed: {:?}", err);
+                error!("gsc remove leaf failed: {err:?}");
                 binder_error::gsc()
             })?;
 
@@ -685,7 +684,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
         api_delay_schedule: &[DelayScheduleEntry],
         api_insert_mode: InsertMode,
     ) -> binder::Result<()> {
-        self.reconcile_once()?;
+        self.reconcile()?;
 
         // Convert parameters from IPinweaver to storage and GSC types.
         let leaf_id = api_to_storage::leaf_id(api_leaf_id);
@@ -711,7 +710,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
                 return Err(binder_error::leaf_exists());
             }
             _ => {
-                error!("start_insert: unexpected response: {:?}", ret);
+                error!("start_insert: unexpected response: {ret:?}");
                 return Err(binder_error::pinweaver(c"unexpected response"));
             }
         };
@@ -746,7 +745,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
                 &mut resp_buffer,
             )
             .map_err(|err| {
-                error!("gsc insert leaf failed: {:?}", err);
+                error!("gsc insert leaf failed: {err:?}");
                 binder_error::gsc()
             })?;
         let new_leaf_hmac = gsc_to_storage::hmac(&leaf_data.hmac);
@@ -785,10 +784,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
                 return Ok(());
             }
             (op_data, replacing_path) => {
-                error!(
-                    "unexpected (op_data, replacing_path): ({:?}, {:?})",
-                    op_data, replacing_path
-                );
+                error!("unexpected (op_data, replacing_path): ({op_data:?}, {replacing_path:?})");
                 return Err(binder_error::pinweaver(c"unexpected op_data"));
             }
         };
@@ -805,7 +801,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
         api_leaf_id: &LeafId,
         api_low_entropy_secret: &[u8],
     ) -> binder::Result<TryAuthResponse> {
-        self.reconcile_once()?;
+        self.reconcile()?;
 
         // Convert parameters from IPinweaver to storage and GSC types.
         let leaf_id = api_to_storage::leaf_id(api_leaf_id);
@@ -829,7 +825,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
                 return Err(binder_error::leaf_not_found());
             }
             _ => {
-                error!("start_try_auth: unexpected response: {:?}", ret);
+                error!("start_try_auth: unexpected response: {ret:?}");
                 return Err(binder_error::pinweaver(c"unexpected response"));
             }
         };
@@ -850,7 +846,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
                 &mut resp_buffer,
             )
             .map_err(|err| {
-                error!("gsc try auth failed: {:?}", err);
+                error!("gsc try auth failed: {err:?}");
                 binder_error::gsc()
             })?;
         if matches!(result_code, ResultCode::RateLimitReached) {
@@ -887,7 +883,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
             ResultCode::Success => {}
             ResultCode::LowentAuthFailed => return Err(binder_error::low_entropy_auth_failed()),
             _ => {
-                error!("unexpected result code: {:?}", result_code);
+                error!("unexpected result code: {result_code:?}");
                 return Err(binder_error::pinweaver(c"unexpected result code"));
             }
         }
@@ -910,7 +906,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
         strong_reset: bool,
         api_reset_secret: &[u8],
     ) -> binder::Result<()> {
-        self.reconcile_once()?;
+        self.reconcile()?;
 
         // Convert parameters from IPinweaver to storage and GSC types.
         let leaf_id = api_to_storage::leaf_id(api_leaf_id);
@@ -931,7 +927,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
                 return Err(binder_error::leaf_not_found());
             }
             _ => {
-                error!("start_try_auth: unexpected response: {:?}", ret);
+                error!("start_try_auth: unexpected response: {ret:?}");
                 return Err(binder_error::pinweaver(c"unexpected response"));
             }
         };
@@ -952,7 +948,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
                 &mut resp_buffer,
             )
             .map_err(|err| {
-                error!("gsc reset auth failed: {:?}", err);
+                error!("gsc reset auth failed: {err:?}");
                 if matches!(err, TpmError::Response(GscError::ResultCode(code)) if code == ResultCode::ResetAuthFailed)
                 {
                     binder_error::auth_failed()
@@ -995,14 +991,14 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
         _new_high_entropy_secret: Option<&[u8]>,
         _new_delay_schedule: Option<&[Option<DelayScheduleEntry>]>,
     ) -> binder::Result<TryAuthResponse> {
-        self.reconcile_once()?;
+        self.reconcile()?;
 
         // TODO: b/359374997 - Implement.
         Err(binder_error::unsupported_operation())
     }
 
     fn remove(&self, id: &LeafId) -> binder::Result<()> {
-        self.reconcile_once()?;
+        self.reconcile()?;
 
         self.remove_leaf(api_to_storage::leaf_id(id))
     }
@@ -1010,10 +1006,9 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
     fn removeAll(&self, api_leaf_set: LeafSet) -> binder::Result<()> {
         if matches!(api_leaf_set, LeafSet::ALL_LEAVES) {
             self.reset_tree()?;
-            RECONCILED.store(true, Ordering::Release);
             return Ok(());
         }
-        self.reconcile_once()?;
+        self.reconcile()?;
 
         let leaf_set = api_to_storage::leaf_set(api_leaf_set);
 
@@ -1055,9 +1050,9 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
 
     fn reconcile(&self) -> binder::Result<()> {
         if !self.reconcile_storage_with_gsc()? {
+            error!("log replay failed; resetting pinweaver");
             self.reset_tree()?;
         }
-        RECONCILED.store(true, Ordering::Release);
         Ok(())
     }
 

@@ -494,11 +494,11 @@ macro_rules! serde_enums {
     (@match_variant_pat $data:ident, $name:ident :: $variant:ident, $inner:tt) => {
         $name::$variant($data)
     };
-    (@serialize_variant_arm $data:ident, $discriminant:expr, $serializer:ident, ) => {{
+    (@serialize_variant_arm $data:ident, $discriminant:expr_2021, $serializer:ident, ) => {{
         let discriminant: &'static u8 = &$discriminant;
         $crate::util::Serialize::serialize(discriminant, $serializer)
     }};
-    (@serialize_variant_arm $data:ident, $discriminant:expr, $serializer:ident, $inner:tt) => {{
+    (@serialize_variant_arm $data:ident, $discriminant:expr_2021, $serializer:ident, $inner:tt) => {{
         // TODO: b/372549215 - replace with zerocopy extracting the discriminant ref directly.
         // The discriminant expression must not produce a temporary so it can `&'static`.
         let discriminant: &'static u8 = &$discriminant;
@@ -520,7 +520,7 @@ macro_rules! serde_enums {
         pub enum $name:ident {
         $(
             $(#[$variant_attr:meta])*
-            $variant:ident $(($data:tt))? = $discriminant:expr
+            $variant:ident $(($data:tt))? = $discriminant:expr_2021
         ),* $(,)?
         }
     )*) => {$(

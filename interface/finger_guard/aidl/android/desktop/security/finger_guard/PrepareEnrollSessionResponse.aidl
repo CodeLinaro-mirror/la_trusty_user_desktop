@@ -16,6 +16,7 @@
 
 package android.desktop.security.finger_guard;
 
+@VintfStability
 parcelable PrepareEnrollSessionResponse {
     /**
      * The MAC is a 32 bytes HMAC-SHA256 with the session key over the
@@ -26,5 +27,5 @@ parcelable PrepareEnrollSessionResponse {
      * from the input of PrepareEnrollSession, ta_name is the public name
      * identifying the FingerGuard TA, i.e. "finger_guard".
      */
-    byte[] mac;
+    byte[32] mac;
 }

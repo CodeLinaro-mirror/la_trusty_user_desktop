@@ -1,5 +1,5 @@
 /*
- * Copyright (c) 2025, The Android Open Source Project
+ * Copyright (c) 2026, The Android Open Source Project
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
  * you may not use this file except in compliance with the License.
@@ -16,8 +16,18 @@
 
 package android.desktop.security.finger_guard;
 
-parcelable HandshakeResponse {
-    byte[] serverPublicKey;
-    byte[] pkMac;
+@VintfStability
+parcelable DevOptionsToken {
+    /**
+     * The MAC is a 32 bytes HMAC-SHA256 with the session key over the
+     * following string:
+     *         nonce || ta_name || "enable_dev_options"
+     *
+     * where ``||'' represents concatenation; nonce are
+     * from the input, ta_name is the public name identifying the FingerGuard
+     * TA, i.e. "finger_guard".
+     */
+    byte[32] mac;
 }
+
 
