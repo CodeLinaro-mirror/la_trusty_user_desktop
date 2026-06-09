@@ -146,10 +146,11 @@ fn ensure_file_not_exists<T: FileBasedSingleton>(
     load_result: ServiceResult<T>,
 ) -> ServiceResult<()> {
     match load_result {
-        Ok(_) | Err(ServiceError::TrustyFileRw(..)) => {
+        Ok(_) | Err(ServiceError::TrustyFileRead(..)) => {
             Err(ServiceError::StateAlreadyExists(T::FILE_NAME))
         }
-        Err(_) => Ok(()),
+        Err(ServiceError::TrustyFileNotFound(_)) => Ok(()),
+        Err(e) => Err(e),
     }
 }
 

@@ -32,9 +32,15 @@ pub enum ServiceError {
     /// Wrap a file open error from the trusty storage system.
     #[error("{0}: trusty storage file open error at {1}: {2:?}")]
     TrustyFileOpen(&'static str, String, Box<dyn std::fmt::Debug>),
-    /// Wrap a file read/write error from the trusty storage system.
-    #[error("{0}: trusty storage file rw error at {1}: {2:?}")]
-    TrustyFileRw(&'static str, String, Box<dyn std::fmt::Debug>),
+    /// Wrap a file not found error from the trusty storage system.
+    #[error("trusty storage file not found at {0}")]
+    TrustyFileNotFound(String),
+    /// Wrap a file read error from the trusty storage system.
+    #[error("{0}: trusty storage file read error at {1}: {2:?}")]
+    TrustyFileRead(&'static str, String, Box<dyn std::fmt::Debug>),
+    /// Wrap a file write error from the trusty storage system.
+    #[error("{0}: trusty storage file write error at {1}: {2:?}")]
+    TrustyFileWrite(&'static str, String, Box<dyn std::fmt::Debug>),
     /// Wrap a zerocopy conversion error.
     #[error("{0}: zerocopy conversion error")]
     ZcConvert(&'static str),
