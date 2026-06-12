@@ -16,8 +16,8 @@
 
 //! Logic to provision device ids from the GSC directly
 
-use gsc_svc_client::GscServiceClient;
 use gsc_svc_client::tpm_commands::get_device_ids::Subcommand;
+use gsc_svc_client::GscServiceClient;
 use kmr_wire::legacy::SetAttestationIdsRequest;
 use log::error;
 use tipc::TipcError;
@@ -68,8 +68,9 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
     match (ids.device.as_slice(), ids.manufacturer.as_slice(), ids.model.as_slice()) {
         // lapis EVT devices
         (b"lapis", b"Asus", b"CX9406CAA") => {
+            ids.brand = b"ASUS".to_vec();
             ids.manufacturer = b"ASUS".to_vec();
-            ids.model = b"CX9406CAA_CB9406CAA".to_vec();
+            ids.model = b"ASUS Googlebook 14".to_vec();
         }
         // sapphire EVT devices
         (b"sapphire", b"Lenovo", b"DUET CB 13M96P11") => {
@@ -82,6 +83,10 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
         // quartz devices
         (b"quartz", b"HP", b"quartz") => {
             ids.model = b"HP Googlebook 14 inch".to_vec();
+        }
+        // moonstone EVT devices
+        (b"moonstone", b"Acer", b"CP714-2HN") => {
+            ids.model = b"Acer Googlebook 14".to_vec();
         }
         _ => {}
     }

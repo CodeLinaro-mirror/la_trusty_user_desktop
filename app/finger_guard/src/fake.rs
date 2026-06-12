@@ -99,11 +99,7 @@ impl SimulatedTrusty {
         let files = self.files.lock().unwrap();
         match files.get(filename) {
             Some(bytes) => Ok(T::read_from_bytes(bytes).unwrap()),
-            _ => Err(ServiceError::TrustyFileOpen(
-                "not found",
-                filename.to_owned(),
-                Box::new("not found"),
-            )),
+            _ => Err(ServiceError::TrustyFileNotFound(filename.to_owned())),
         }
     }
     fn save_bytes<T: IntoBytes + Immutable>(
@@ -161,7 +157,7 @@ impl TrustyEnvironment for SimulatedTrusty {
 
 /// A fake trusty environment that simulates a bad storage device.
 ///
-/// It behaves like `SimulatedTrusty` except that it returns a `TrustyFileRw` error
+/// It behaves like `SimulatedTrusty` except that it returns a `TrustyFileRead` error
 /// when attempting to load any file if it exists.
 pub struct FaultyReadTrusty {
     simulated_trusty: SimulatedTrusty,
@@ -174,7 +170,7 @@ impl FaultyReadTrusty {
     }
 
     fn load_bytes<T: FromBytes>(&self, filename: &str) -> ServiceResult<T> {
-        self.simulated_trusty.load_bytes::<T>(filename).and(Err(ServiceError::TrustyFileRw(
+        self.simulated_trusty.load_bytes::<T>(filename).and(Err(ServiceError::TrustyFileRead(
             "read failed",
             filename.to_owned(),
             Box::new("faulty read trusty"),

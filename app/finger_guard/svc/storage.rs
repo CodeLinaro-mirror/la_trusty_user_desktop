@@ -24,17 +24,26 @@ use zerocopy::{FromBytes, Immutable, IntoBytes};
 trait MapStorageErrExt<T> {
     fn wrap_storage_err(self, msg: &'static str) -> ServiceResult<T>;
     fn wrap_file_open_err(self, msg: &'static str, file_name: String) -> ServiceResult<T>;
-    fn wrap_file_rw_err(self, msg: &'static str, file_name: String) -> ServiceResult<T>;
+    fn wrap_file_read_err(self, msg: &'static str, file_name: String) -> ServiceResult<T>;
+    fn wrap_file_write_err(self, msg: &'static str, file_name: String) -> ServiceResult<T>;
 }
 impl<T> MapStorageErrExt<T> for Result<T, storage::Error> {
     fn wrap_storage_err(self, msg: &'static str) -> ServiceResult<T> {
         self.map_err(|e| ServiceError::TrustyStorage(msg, Box::new(e)))
     }
     fn wrap_file_open_err(self, msg: &'static str, file_name: String) -> ServiceResult<T> {
-        self.map_err(|e| ServiceError::TrustyFileOpen(msg, file_name, Box::new(e)))
+        self.map_err(|e| match e {
+            storage::Error::Code(trusty_sys::Error::NotFound) => {
+                ServiceError::TrustyFileNotFound(file_name)
+            }
+            _ => ServiceError::TrustyFileOpen(msg, file_name, Box::new(e)),
+        })
     }
-    fn wrap_file_rw_err(self, msg: &'static str, file_name: String) -> ServiceResult<T> {
-        self.map_err(|e| ServiceError::TrustyFileRw(msg, file_name, Box::new(e)))
+    fn wrap_file_read_err(self, msg: &'static str, file_name: String) -> ServiceResult<T> {
+        self.map_err(|e| ServiceError::TrustyFileRead(msg, file_name, Box::new(e)))
+    }
+    fn wrap_file_write_err(self, msg: &'static str, file_name: String) -> ServiceResult<T> {
+        self.map_err(|e| ServiceError::TrustyFileWrite(msg, file_name, Box::new(e)))
     }
 }
 
@@ -59,11 +68,11 @@ pub trait PersistedState: FromBytes + IntoBytes + Immutable {
             .wrap_file_open_err("failed to open file", file_name.to_owned())?;
         let file_size = session
             .get_size(&secure_file)
-            .wrap_file_rw_err("failed to read file size", file_name.to_owned())?;
+            .wrap_file_read_err("failed to read file size", file_name.to_owned())?;
         let mut buffer = vec![0u8; file_size];
         let all_bytes = session
             .read_all(&secure_file, buffer.as_mut_slice())
-            .wrap_file_rw_err("failed to read", file_name.to_owned())?;
+            .wrap_file_read_err("failed to read", file_name.to_owned())?;
         Self::read_from_bytes(&all_bytes)
             .map_err(|_| ServiceError::ZcConvert("failed to deserialize file content"))
     }
@@ -77,7 +86,7 @@ pub trait PersistedState: FromBytes + IntoBytes + Immutable {
         let serialized_bytes = Self::as_bytes(&self);
         session
             .write_all(&mut secure_file, &serialized_bytes)
-            .wrap_file_rw_err("failed to write", file_name.to_owned())?;
+            .wrap_file_write_err("failed to write", file_name.to_owned())?;
         Ok(())
     }
 }
