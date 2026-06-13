@@ -82,7 +82,7 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
         }
         // quartz devices
         (b"quartz", b"HP", b"quartz") => {
-            ids.model = b"HP Googlebook 14 inch".to_vec();
+            ids.model = b"HP Googlebook 14".to_vec();
         }
         // moonstone EVT devices
         (b"moonstone", b"Acer", b"CP714-2HN") => {
