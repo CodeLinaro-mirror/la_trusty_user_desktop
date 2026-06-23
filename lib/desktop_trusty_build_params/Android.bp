@@ -22,17 +22,43 @@ GSC_FW_TYPE = select(soong_config_variable("gsc", "fw_type"), {
     default: "",
 })
 
+GSC_MAX_MSG_LEN = select(soong_config_variable("gsc", "max_msg_len"), {
+    any @ value: value,
+    default: "2048",
+})
+
+genrule {
+    name: "desktop_trusty_build_params_rs_src",
+    out: ["lib.rs"],
+    cmd: "case \"" + GSC_MAX_MSG_LEN + "\" in " +
+    "  *[!0-9]*) echo 'Error: GSC_MAX_MSG_LEN must be a positive integer, got " + GSC_MAX_MSG_LEN + "' >&2; exit 1;; " +
+    "  0) echo 'Error: GSC_MAX_MSG_LEN must be greater than 0' >&2; exit 1;; " +
+    "esac; (" +
+    "    echo '#![no_std]'; " +
+    "    echo '#![allow(missing_docs)]'; " +
+    "    echo 'pub const GSC_FW_TYPE: &str = \"" + GSC_FW_TYPE + "\";'; " +
+    "    echo 'pub const GSC_MAX_MSG_LEN: usize = " + GSC_MAX_MSG_LEN + ";'; " +
+    ") > $(out)",
+}
+
 genrule {
     name: "desktop_trusty_build_params_rs",
-    srcs: ["desktop_trusty_build_params_rules.mk"],
+    srcs: [
+        "desktop_trusty_build_params_rules.mk",
+        ":desktop_trusty_build_params_rs_src",
+    ],
     out: [
         "lib.rs",
         "rules.mk",
     ],
-    cmd: "(" +
-        "    echo '#![no_std]';" +
-        "    echo '#![allow(missing_docs)]';" +
-        "    echo 'pub const GSC_FW_TYPE: &str = \"" + GSC_FW_TYPE + "\";'" +
-        ") > $(genDir)/lib.rs;" +
-        "cp $(location desktop_trusty_build_params_rules.mk) $(genDir)/rules.mk;",
+    cmd: "cp $(location :desktop_trusty_build_params_rs_src) $(genDir)/lib.rs && " +
+        "cp $(location desktop_trusty_build_params_rules.mk) $(genDir)/rules.mk",
+}
+
+rust_library {
+    name: "libdesktop_trusty_build_params",
+    crate_name: "desktop_trusty_build_params",
+    srcs: [":desktop_trusty_build_params_rs_src"],
+    host_supported: true,
+    vendor_available: true,
 }
