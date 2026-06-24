@@ -120,7 +120,13 @@ impl StrongBox {
     }
     fn process_req(&mut self, req: PerformOpReq) -> PerformOpResponse {
         match req {
-            PerformOpReq::DeviceAddRngEntropy(_req) => {
+            PerformOpReq::DeviceAddRngEntropy(req) => {
+                if req.data.len() > 2048 {
+                    return op_error_rsp(
+                        KeyMintOperation::DeviceAddRngEntropy,
+                        km_err!(InvalidInputLength, "Entropy data too large"),
+                    );
+                }
                 // The GSC has a HWRNG so this is a no-op.
                 op_ok_rsp(PerformOpRsp::DeviceAddRngEntropy(AddRngEntropyResponse {}))
             }
