@@ -39,7 +39,7 @@ use tpm_commands::pinweaver::{
     LogEntryData, Pinweaver, Secret, TimeDiff, TreeParams as GscTreeParams, ValidPcrCriteria,
     DELAY_SCHEDULE_ENTRIES,
 };
-use zerocopy::{IntoBytes, LittleEndian, U64};
+use zerocopy::{FromBytes, IntoBytes, LittleEndian, TryFromBytes, U64};
 
 const DEFAULT_TREE_HEIGHT: u8 = 6u8;
 const DEFAULT_TREE_BITS_PER_LEVEL: u8 = 2u8;
@@ -1058,5 +1058,97 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
 
     fn testStorage(&self, request: &[u8]) -> binder::Result<Vec<u8>> {
         self.storage.request_raw(request).map_err(binder_error::from_tipc)
+    }
+
+    fn getTimeout(&self, api_leaf_id: &LeafId) -> binder::Result<i64> {
+        self.reconcile()?;
+
+        let leaf_id = api_to_storage::leaf_id(api_leaf_id);
+
+        let start_request = StartOpRequest::TryAuth(leaf_id);
+        let ret = self.first_request_helper(&StorageRequest::StartOp(start_request.clone()))?;
+
+        let leaf_contents = match ret {
+            StorageResponse::StartOp(StartOpResponse {
+                op_data:
+                    StartOpResponseData::TryAuth(StartTryAuthResponseData {
+                        leaf_contents,
+                        ..
+                    }),
+                ..
+            }) => leaf_contents,
+            StorageResponse::Error(ResponseError::DoesNotExist) => {
+                return Ok(0);
+            }
+            _ => {
+                error!("get_timeout: unexpected response: {ret:?}");
+                return Err(binder_error::pinweaver(c"unexpected response"));
+            }
+        };
+
+        let unimported_leaf_data = tpm_commands::pinweaver::UnimportedLeafData::ref_from_bytes(leaf_contents.as_ref())
+            .map_err(|err| {
+                error!("Failed to parse leaf data: {err:?}");
+                binder_error::pinweaver(c"failed to parse leaf data")
+            })?;
+
+        let pub_len = unimported_leaf_data.header().pub_len() as usize;
+        if unimported_leaf_data.data.len() < pub_len {
+            error!("Leaf public data is truncated");
+            return Err(binder_error::pinweaver(c"leaf public data is truncated"));
+        }
+        let pub_data = &unimported_leaf_data.data[0..pub_len];
+        let public_data = tpm_commands::pinweaver::LeafPublicData::try_ref_from_bytes(pub_data)
+            .map_err(|err| {
+                error!("Failed to parse public data: {err:?}");
+                binder_error::pinweaver(c"failed to parse public data")
+            })?;
+
+        let attempt_count = public_data.attempt_count.get();
+        if attempt_count == 0 {
+            return Ok(0);
+        }
+
+        let mut delay_secs: u32 = 0;
+        let mut prev_entry_attempts: u32 = 0;
+        let mut prev_delay_secs: u32 = 0;
+        for entry in public_data.delay_schedule.iter() {
+            let entry_attempts = entry.attempt_count.get();
+            let entry_delay = entry.time_diff.to_secs();
+            if entry_attempts < prev_entry_attempts || entry_delay < prev_delay_secs {
+                break;
+            }
+            if attempt_count >= entry_attempts {
+                delay_secs = entry_delay;
+            } else {
+                break;
+            }
+            prev_entry_attempts = entry_attempts;
+            prev_delay_secs = entry_delay;
+        }
+
+        if delay_secs == 0 {
+            return Ok(0);
+        }
+
+        let (_, current_ts) = self.gsc.sys_info().map_err(|err| {
+            error!("gsc sys_info failed: {err:?}");
+            binder_error::gsc()
+        })?;
+
+        let current_boot = current_ts.boot_count.get();
+        let current_timer = current_ts.timer_value.get();
+        let last_boot = public_data.last_access.boot_count.get();
+        let last_timer = public_data.last_access.timer_value.get();
+
+        let elapsed_secs = if current_boot == last_boot {
+            current_timer.saturating_sub(last_timer)
+        } else {
+            current_timer
+        };
+
+        let remaining_secs = (delay_secs as u64).saturating_sub(elapsed_secs);
+
+        Ok(i64::try_from(remaining_secs * 1000).unwrap_or(i64::MAX))
     }
 }

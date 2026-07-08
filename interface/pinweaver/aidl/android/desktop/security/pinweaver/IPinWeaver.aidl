@@ -179,4 +179,14 @@ interface IPinWeaver {
      * return the storage response.
      */
     byte[] testStorage(in byte[] request);
+
+    /**
+     * Gets the currently remaining throttling timeout, in milliseconds, for the
+     * identified leaf.
+     *
+     * @param id The leaf to retrieve the timeout for
+     * @return A positive number that gives the remaining timeout in
+     *         milliseconds, or 0 if there is no remaining timeout.
+     */
+    long getTimeout(in LeafId id);
 }

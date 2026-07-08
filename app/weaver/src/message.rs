@@ -18,6 +18,7 @@ use crate::WeaverTAError;
 
 const OP_TYPE_READ: u8 = 0x00;
 const OP_TYPE_WRITE: u8 = 0x01;
+const OP_TYPE_GET_TIMEOUT: u8 = 0x02;
 
 const SIZE_OF_OP: usize = 1;
 const SIZE_OF_SLOT_ID: usize = 4;
@@ -31,14 +32,18 @@ pub enum ResponseStatus {
     Throttle = 3,
 }
 
+#[allow(clippy::enum_variant_names)]
 pub enum WeaverHalRequest {
     ReadRequest { slot_id: i32, key: Vec<u8> },
     WriteRequest { slot_id: i32, key: Vec<u8>, value: Vec<u8> },
+    GetTimeoutRequest { slot_id: i32 },
 }
 
+#[allow(clippy::enum_variant_names)]
 pub enum WeaverHalResponse {
     ReadResponse { status: ResponseStatus, timeout: u64, value: Vec<u8> },
     WriteResponse { status: ResponseStatus },
+    GetTimeoutResponse { timeout: u64 },
 }
 
 #[derive(Default)]
@@ -113,6 +118,13 @@ impl WeaverMessageParser for BinaryMessageParser {
                     ));
                 }
             }
+            OP_TYPE_GET_TIMEOUT => {
+                if msg.len() < SIZE_OF_OP + SIZE_OF_SLOT_ID {
+                    return Err(WeaverTAError::BadMessage(
+                        "GetTimeout message is too short".to_string(),
+                    ));
+                }
+            }
             _ => {
                 return Err(WeaverTAError::BadMessage(format!(
                     "Invalid operation type: {operation_type}"
@@ -128,6 +140,10 @@ impl WeaverMessageParser for BinaryMessageParser {
                 .map_err(|_| WeaverTAError::BadMessage("Could not get slot id".to_string()))?,
         );
         current_offset += SIZE_OF_SLOT_ID;
+
+        if operation_type == OP_TYPE_GET_TIMEOUT {
+            return Ok(WeaverHalRequest::GetTimeoutRequest { slot_id });
+        }
 
         // Get key size
         let byte_slice_key_size = &msg[current_offset..current_offset + SIZE_OF_SIZE];
@@ -183,6 +199,14 @@ impl WeaverMessageParser for BinaryMessageParser {
                 ret_msg.extend_from_slice(&timeout.to_le_bytes());
                 ret_msg.extend_from_slice(&(value.len() as u32).to_le_bytes());
                 ret_msg.extend_from_slice(&value);
+
+                Ok(ret_msg)
+            }
+            WeaverHalResponse::GetTimeoutResponse { timeout } => {
+                let mut ret_msg = Vec::with_capacity(SIZE_OF_OP + SIZE_OF_TIMEOUT);
+
+                ret_msg.push(0u8);
+                ret_msg.extend_from_slice(&timeout.to_le_bytes());
 
                 Ok(ret_msg)
             }
