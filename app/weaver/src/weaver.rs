@@ -45,6 +45,7 @@ pub(crate) trait Weaver {
         key: &[u8],
         value: &[u8],
     ) -> Result<WeaverHalResponse, WeaverTAError>;
+    fn get_timeout(&self, slot_id: i32) -> Result<WeaverHalResponse, WeaverTAError>;
 }
 
 pub(crate) fn connect_to_pinweaver() -> Result<PinWeaverImpl, WeaverTAError> {
@@ -92,7 +93,7 @@ impl Weaver for PinWeaverImpl {
 
                 Ok(WeaverHalResponse::ReadResponse {
                     status: ResponseStatus::Throttle,
-                    timeout,
+                    timeout: timeout * 1000,
                     value: Vec::new(),
                 })
             }
@@ -155,5 +156,26 @@ impl Weaver for PinWeaverImpl {
         .map_err(|e| WeaverTAError::PinweaverError("Could not perform 'insert'".to_string(), e))?;
 
         Ok(WeaverHalResponse::WriteResponse { status: ResponseStatus::Ok })
+    }
+
+    fn get_timeout(&self, slot_id: i32) -> Result<WeaverHalResponse, WeaverTAError> {
+        let timeout = retry_if_not_ready!(self
+            .pinweaver_connection
+            .getTimeout(&LeafId { leafSet: LeafSet::WEAVER, id: slot_id }));
+
+        match timeout {
+            Ok(timeout) => {
+                let timeout = u64::try_from(timeout).map_err(|_| {
+                    WeaverTAError::PinweaverUnexpectedResult(format!(
+                        "Invalid timeout value {timeout} given"
+                    ))
+                })?;
+                Ok(WeaverHalResponse::GetTimeoutResponse { timeout })
+            }
+            Err(e) => Err(WeaverTAError::PinweaverError(
+                "Could not perform 'getTimeout'".to_string(),
+                e,
+            )),
+        }
     }
 }

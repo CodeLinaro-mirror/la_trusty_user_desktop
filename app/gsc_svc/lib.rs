@@ -37,6 +37,29 @@ const GSC_SERVICE_PORT: &str = "com.android.trusty.rust.GscAppService.V1";
 const TUNNEL_SERVICE_PORT: &str = "com.android.trusty.rust.GscTunnelService.V1";
 const BP_SERVICE_PORT: &str = "com.android.trusty.rust.BootParamsService.V1.bnd";
 
+const BP_ACCESSIBLE_UUIDS: [Uuid; 10] = [
+    // KeyMint TEE UUID
+    Uuid::new(0x5f902ace, 0x5e5c, 0x4cd8, [0xae, 0x54, 0x87, 0xb8, 0x8c, 0x22, 0xdd, 0xaf]),
+    // KeyMint Rust UUID
+    Uuid::new(0x2e5415f0, 0xd4d5, 0x4a18, [0x83, 0x8f, 0x29, 0x64, 0x7d, 0xfc, 0x01, 0xd7]),
+    // KeyMint Rust Unittest UUID
+    Uuid::new(0xd322eec9, 0x6d03, 0x49fa, [0x82, 0x1c, 0x1c, 0xcd, 0x27, 0x05, 0x71, 0x9c]),
+    // StrongBox KeyMint UUID
+    Uuid::new(0xc6b5b730, 0xf21c, 0x480b, [0xad, 0x6f, 0xcc, 0x19, 0x76, 0x80, 0xb7, 0x6c]),
+    // KeyMint StrongBox Test UUID
+    Uuid::new(0xa03187ca, 0xd7c2, 0x4702, [0x86, 0xb7, 0x8e, 0x38, 0x59, 0xba, 0x88, 0xe8]),
+    // Secretkeeper Test UUID
+    Uuid::new(0x42f86a25, 0x4c38, 0x42c8, [0xae, 0x60, 0xd2, 0x4a, 0x66, 0x7a, 0xcf, 0x8c]),
+    // Secretkeeper App UUID
+    Uuid::new(0x0ec49f18, 0xd909, 0x400d, [0x95, 0x90, 0xfe, 0x40, 0x5a, 0x6e, 0xc5, 0xb6]),
+    // Hwkey TA UUID
+    Uuid::new(0x8725bc1c, 0xb333, 0x47f7, [0x9d, 0xff, 0x57, 0x30, 0xaa, 0x18, 0xf6, 0xbf]),
+    // RKP Test UUID
+    Uuid::new(0xd9ee7957, 0x6216, 0x489c, [0x9b, 0x47, 0x33, 0x14, 0x10, 0xa2, 0x2e, 0xec]),
+    // RKP App UUID
+    Uuid::new(0x598c7f41, 0x167b, 0x4df6, [0x9c, 0xc3, 0x44, 0x91, 0xb1, 0x19, 0xd3, 0x35]),
+];
+
 /// A GscProxy implements the IGsc binder interface and forwards requests from trusty apps to the
 /// GSC over a GscTunnel.
 pub struct GscProxy {
@@ -189,8 +212,10 @@ pub fn init_and_start_loop() -> Result<(), TipcError> {
         .add_service(Rc::new(tunnel), tunnel_cfg)
         .expect("Could not add tunnel service to dispatcher");
 
-    let bp_cfg =
-        PortCfg::new(BP_SERVICE_PORT).expect("Could not create port config").allow_ta_connect();
+    let bp_cfg = PortCfg::new(BP_SERVICE_PORT)
+        .expect("Could not create port config")
+        .allow_ta_connect()
+        .allowed_uuids(&BP_ACCESSIBLE_UUIDS);
     let bp = boot_params_svc::create_boot_params_service();
     let bp_rpc_server = RpcServer::new_per_session(move |_uuid| Some(bp.as_binder()));
     dispatcher

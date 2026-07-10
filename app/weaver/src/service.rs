@@ -127,6 +127,13 @@ impl<M: WeaverMessageParser, W: Weaver> Service for WeaverHalTA<M, W> {
                     WeaverHalResponse::WriteResponse { status: ResponseStatus::Failed }
                 })
             }
+            WeaverHalRequest::GetTimeoutRequest { slot_id } => {
+                trace!("Received a get timeout message.");
+                self.weaver_impl.get_timeout(slot_id).unwrap_or_else(|e| {
+                    error!("Unexpected error while performing weaver get_timeout: {e:?}");
+                    WeaverHalResponse::GetTimeoutResponse { timeout: 0 }
+                })
+            }
         };
 
         // Serialize message to send
