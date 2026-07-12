@@ -31,10 +31,17 @@
 //!    validation blocks, keeping the Trusty TA's Trusted Computing Base (TCB) small.
 
 use crate::hat_seed_provisioning_service::HatSeedProvError;
+use authgraph_core::key::{DiceChainEntry, DiceChainEntryPayload};
 use core::convert::TryFrom;
 use coset::cbor::value::Value;
+use coset::{iana, AsCborValue, CoseKey};
 use std::string::{String, ToString};
 use std::vec::Vec;
+
+pub use authgraph_core::key::{
+    AUTHORITY_HASH as DICE_AUTHORITY_HASH, ISSUER as DICE_ISSUER, MODE as DICE_MODE,
+    SUBJECT as DICE_SUBJECT, SUBJECT_PUBLIC_KEY as DICE_SUBJECT_PUBLIC_KEY,
+};
 
 /// Corresponds to `CONFIG_DESC_PAYLOAD_DESCRIPTORS` (-71002) in AVF DICE Specification.
 const SUBCOMPONENT_DESCRIPTORS: i64 = -71002;
@@ -44,12 +51,6 @@ const SUB_COMPONENT_NAME: i64 = 1;
 const SUB_COMPONENT_VERSION: i64 = 2;
 const SUB_COMPONENT_CODE_HASH: i64 = 3;
 const SUB_COMPONENT_AUTHORITY_HASH: i64 = 4;
-
-/// COSE Key parameters labels according to RFC 9052 and RFC 9053.
-/// `-2` corresponds to the X coordinate for OKP (Ed25519) or EC2 (P-256/P-384).
-/// `-3` corresponds to the Y coordinate for EC2.
-const COSE_KEY_PARAM_X: i64 = -2;
-const COSE_KEY_PARAM_Y: i64 = -3;
 
 /// SEC1 prefix for an uncompressed elliptic curve point.
 /// The prefix `0x04` signals that the public key is represented as an uncompressed (x, y) point.
@@ -181,36 +182,103 @@ use coset::CborSerializable;
 /// # Architectural Alignment
 /// This function mirrors the `PublicKey` parser used in `libavf_attestation::dice::PublicKey`
 /// (found in `packages/modules/Virtualization/libs/libavf_attestation/src/dice.rs`).
-///
-/// It safely extracts raw public keys from `CoseKey` payloads for both `OKP` (Ed25519)
-/// and `EC2` (P-256/P-384) key types, conforming to the canonical Android hardware
-/// security DICE schema.
-pub fn extract_pub_key(data: &[u8]) -> Result<Vec<u8>, &'static str> {
-    if let Ok(key) = coset::CoseKey::from_slice(data) {
-        let mut x = None;
-        let mut y = None;
-        for (param, value) in &key.params {
+pub fn extract_pub_key(key: &coset::CoseKey) -> Result<Vec<u8>, &'static str> {
+    const EC2_KEY_X: i64 = iana::Ec2KeyParameter::X as i64;
+    const EC2_KEY_Y: i64 = iana::Ec2KeyParameter::Y as i64;
+
+    let mut x = None;
+    let mut y = None;
+    for (param, value) in &key.params {
+        if let Value::Bytes(b) = value {
             match param {
-                coset::Label::Int(COSE_KEY_PARAM_X) => {
-                    if let Value::Bytes(b) = value {
-                        x = Some(b);
-                    }
-                }
-                coset::Label::Int(COSE_KEY_PARAM_Y) => {
-                    if let Value::Bytes(b) = value {
-                        y = Some(b);
-                    }
-                }
+                coset::Label::Int(EC2_KEY_X) => x = Some(b),
+                coset::Label::Int(EC2_KEY_Y) => y = Some(b),
                 _ => {}
             }
         }
-        let x = x.ok_or("Missing X coordinate")?;
-        let y = y.ok_or("Missing Y coordinate")?;
-        let mut pub_key = Vec::with_capacity(1 + x.len() + y.len());
-        pub_key.push(SEC1_UNCOMPRESSED_POINT_PREFIX);
-        pub_key.extend_from_slice(x);
-        pub_key.extend_from_slice(y);
-        return Ok(pub_key);
     }
-    Err("Failed to parse as COSE key")
+    let x = x.ok_or("Missing X coordinate")?;
+    let y = y.ok_or("Missing Y coordinate")?;
+    let mut pub_key = Vec::with_capacity(1 + x.len() + y.len());
+    pub_key.push(SEC1_UNCOMPRESSED_POINT_PREFIX);
+    pub_key.extend_from_slice(x);
+    pub_key.extend_from_slice(y);
+    Ok(pub_key)
+}
+
+/// Helper to parse raw BCC CBOR arrays into a CoseKey (root) and chain of certificates
+pub fn parse_bcc(bcc_bytes: &[u8]) -> Result<(CoseKey, Vec<DiceChainEntry>), HatSeedProvError> {
+    let bcc_value = Value::from_slice(bcc_bytes)
+        .map_err(|e| HatSeedProvError::Internal(format!("Failed to parse BCC CBOR: {:?}", e)))?;
+    let bcc_array = bcc_value
+        .as_array()
+        .ok_or_else(|| HatSeedProvError::Internal("BCC is not a CBOR array".to_owned()))?;
+
+    if bcc_array.is_empty() {
+        return Err(HatSeedProvError::Internal("BCC array is empty".to_owned()));
+    }
+
+    let root_key_cose = CoseKey::from_cbor_value(bcc_array[0].clone()).map_err(|e| {
+        HatSeedProvError::Internal(format!("Failed to parse BCC root key: {:?}", e))
+    })?;
+
+    let mut certs = Vec::with_capacity(bcc_array.len() - 1);
+    for cert_val in &bcc_array[1..] {
+        certs.push(DiceChainEntry::from_cbor_value(cert_val.clone()).map_err(|e| {
+            HatSeedProvError::Internal(format!("Failed to parse BCC cert: {:?}", e))
+        })?);
+    }
+
+    Ok((root_key_cose, certs))
+}
+
+/// Helper to create a basic DICE chain entry payload for Trusty ephemeral keys.
+pub fn create_trusty_dice_payload(
+    last_payload: DiceChainEntryPayload,
+    subject_name: String,
+    sp_key_bytes: Vec<u8>,
+) -> Result<Value, HatSeedProvError> {
+    let mut payload_map = Vec::new();
+
+    let issuer_name = last_payload
+        .subject
+        .ok_or_else(|| HatSeedProvError::Internal("Missing subject in last cert".into()))?;
+    payload_map.push((Value::Integer(DICE_ISSUER.into()), Value::Text(issuer_name)));
+
+    payload_map.push((Value::Integer(DICE_SUBJECT.into()), Value::Text(subject_name)));
+    payload_map.push((Value::Integer(DICE_SUBJECT_PUBLIC_KEY.into()), Value::Bytes(sp_key_bytes)));
+    let mode = last_payload
+        .mode
+        .ok_or_else(|| HatSeedProvError::Internal("Missing mode in last cert".into()))?;
+    payload_map.push((Value::Integer(DICE_MODE.into()), Value::Bytes(mode)));
+
+    let authority_hash = last_payload
+        .authority_hash
+        .ok_or_else(|| HatSeedProvError::Internal("Missing authority hash in last cert".into()))?;
+    payload_map.push((Value::Integer(DICE_AUTHORITY_HASH.into()), Value::Bytes(authority_hash)));
+
+    Ok(Value::Map(payload_map))
+}
+
+/// Validates that the provided root public key matches one of the hardware-rooted reference keys.
+pub fn validate_root_matches_reference(
+    peer_cert_chain: &authgraph_core::key::CertChain,
+    reference_chain: &[Vec<u8>],
+) -> Result<(), HatSeedProvError> {
+    if reference_chain.is_empty() {
+        return Err(HatSeedProvError::DiceValidationFailed("Empty reference chain"));
+    }
+
+    let provided_pub_key = extract_pub_key(peer_cert_chain.root_key.get_key_ref())
+        .map_err(|_| HatSeedProvError::DiceValidationFailed("Failed to parse provided root key"))?;
+
+    if reference_chain.iter().any(|ref_cert_bytes| {
+        CoseKey::from_slice(ref_cert_bytes).is_ok_and(|ref_cose_key| {
+            extract_pub_key(&ref_cose_key)
+                .is_ok_and(|reference_pub_key| reference_pub_key == provided_pub_key)
+        })
+    }) {
+        return Ok(());
+    }
+    Err(HatSeedProvError::DiceValidationFailed("Root public key mismatch for DICE chain"))
 }
