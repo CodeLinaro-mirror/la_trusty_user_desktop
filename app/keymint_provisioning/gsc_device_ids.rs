@@ -73,7 +73,7 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
             ids.model = b"ASUS Googlebook 14".to_vec();
         }
         // sapphire EVT devices
-        (b"sapphire", b"Lenovo", b"DUET CB 13M96P11") => {
+        (b"sapphire", b"Lenovo", b"DUET CB 13M96P11" | b"Lenovo Duet 13M9611") => {
             ids.model = b"DUET 13M9611".to_vec();
         }
         // ruby devices
