@@ -73,6 +73,7 @@ impl FileBasedSingleton for &InitParams {
 /// a SDCP client session.
 pub struct SdcpParams {
     device_public_key: crypto::P256Point,
+    firmware_hash: crypto::HashValue,
     tpm_seed: crypto::Secret,
 }
 impl FileBasedSingleton for SdcpParams {
@@ -683,8 +684,6 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
         &self,
         sdcp_claim: &SdcpClaim,
     ) -> ServiceResult<SdcpClientSessionResponse> {
-        // TODO(b/451630059): consider to pin firmware hash in SdcpParams so we don't need to
-        // maintain an allowlist of possible firmware hash values.
         ensure_file_not_exists(self.state.init_params.get(&self.state.trusty))?;
         let device_boot_state = self.state.get_device_boot_state()?;
         let model_key = crypto::P256Point::from(&sdcp_claim.modelPublicKey);
@@ -709,12 +708,19 @@ impl<T: TrustyEnvironment> FingerGuardService<T> {
 
         let sdcp_params = self.state.sdcp_params.get_sdcp_session(&self.state.trusty, || {
             let device_public_key = crypto::P256Point::from(&sdcp_claim.devicePublicKey);
-            let sdcp_params =
-                SdcpParams { device_public_key, tpm_seed: crypto::Secret::generate() };
+            let firmware_hash = crypto::HashValue::from(&sdcp_claim.firmwareHash);
+            let sdcp_params = SdcpParams {
+                device_public_key,
+                firmware_hash,
+                tpm_seed: crypto::Secret::generate(),
+            };
             Ok(sdcp_params)
         })?;
         if sdcp_params.device_public_key != &sdcp_claim.devicePublicKey {
             return Err(ServiceError::StateAlreadyExists("inconsistent device key"));
+        }
+        if sdcp_params.firmware_hash != &sdcp_claim.firmwareHash {
+            return Err(ServiceError::StateAlreadyExists("inconsistent firmware hash"));
         }
         let client_nonce = crypto::Nonce::from(&sdcp_claim.nonce);
         let nonce = crypto::Nonce::generate();
@@ -2017,6 +2023,7 @@ mod test {
         // Pre-populate sdcp_params in trusty disk.
         let sdcp_params = SdcpParams {
             device_public_key: crypto::P256Point::from(&[0; 65]),
+            firmware_hash: crypto::HashValue::from(&[0; 32]),
             tpm_seed: crypto::Secret::generate(),
         };
         trusty.save_sdcp_params(&sdcp_params).unwrap();
@@ -2088,5 +2095,20 @@ mod test {
         let sdcp_client_state = SdcpClientState::new();
         let (sdcp_claim, _) = sdcp_client_state.generate_sdcp_claim();
         assert!(service.create_sdcp_client_session(&sdcp_claim).is_err());
+    }
+
+    #[test]
+    fn test_sdcp_session_firmware_hash_pinning() {
+        let (_, service, _, sdcp_client_state) = service_sdcp_session_setup();
+        // Create a claim with the same model and device key, but different firmware hash.
+        let mut different_client_state = sdcp_client_state;
+        different_client_state.firmware_hash =
+            crypto::HashValue::from(&rng::generate_random_buffer::<32>());
+        let (sdcp_claim, _) = different_client_state.generate_sdcp_claim();
+        let err = service.create_sdcp_client_session(&sdcp_claim).unwrap_err();
+        assert!(matches!(
+            err,
+            super::ServiceError::StateAlreadyExists("inconsistent firmware hash")
+        ));
     }
 }
