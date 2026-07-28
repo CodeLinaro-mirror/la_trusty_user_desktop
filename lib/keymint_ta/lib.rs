@@ -65,6 +65,9 @@ pub fn keymint_ta(
 
 /// Get the UDS signer name used when packaging the UDS certificate for RKP CSRs.
 pub fn uds_signer_name() -> &'static str {
+    if desktop_trusty_build_params::FORCE_UDS_REMOTE_PROVISIONING {
+        return "ChromeOS PCA v1";
+    }
     match desktop_trusty_build_params::GSC_FW_TYPE {
         "cr50" => "ChromeOS PCA v1",
         "ti50" => "OpenTitan NT11",
