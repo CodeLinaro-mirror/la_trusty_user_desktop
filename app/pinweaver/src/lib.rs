@@ -40,11 +40,17 @@ impl service::PinWeaverServiceDeps for ProdDeps {
     type Gsc = GscServiceClient;
 }
 
-fn log_formatter(record: &log::Record) -> String {
+fn log_formatter(record: &log::Record, writer: &mut dyn std::io::Write) -> std::io::Result<()> {
     // line number should be present, so keeping it simple by just returning a 0.
     let line = record.line().unwrap_or(0);
     let file = record.file().unwrap_or("unknown file");
-    format!("{}: pinweaver: {}:{} {}\n", record.level(), file, line, record.args())
+    writer.write_fmt(format_args!(
+        "{}: pinweaver: {}:{} {}\n",
+        record.level(),
+        file,
+        line,
+        record.args()
+    ))
 }
 
 pub fn init_and_start_loop() -> tipc::Result<()> {
