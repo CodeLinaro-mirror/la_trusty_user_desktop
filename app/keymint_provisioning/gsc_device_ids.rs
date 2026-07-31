@@ -77,7 +77,7 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
             ids.model = b"DUET 13M9611".to_vec();
         }
         // ruby devices
-        (b"ruby", b"Lenovo", b"Lenovo 15IPH12") => {
+        (b"ruby", b"Lenovo", b"Lenovo 15IPH12" | b"Lenovo GB 15IPH12") => {
             ids.model = b"Lenovo Googlebook 15".to_vec();
         }
         // quartz devices
