@@ -21,13 +21,13 @@ use alloc::{rc::Rc, vec::Vec};
 use android_system_desktop_security_gsc::aidl::android::system::desktop::security::gsc::IGsc::IGsc;
 use binder::Strong;
 use core::{cell::RefCell, fmt};
-use kmr_common::{Error, ErrorKind, ErrorLocation, km_err, km_verr};
+use kmr_common::{km_err, km_verr, Error, ErrorKind, ErrorLocation};
 use kmr_ta::{HardwareInfo, RpcInfo, RpcInfoV3};
 use kmr_wire::keymint::ErrorCode;
 use log::{debug, error, trace};
 use tipc::{
-    ConnectResult, Deserialize, Handle, Manager, MessageResult, PortCfg, Serialize, Serializer,
-    Service, TipcError, Uuid, service_dispatcher,
+    service_dispatcher, ConnectResult, Deserialize, Handle, Manager, MessageResult, PortCfg,
+    Serialize, Serializer, Service, TipcError, Uuid,
 };
 use tpm_commands::{
     TpmRequestBuildError, TpmRequestMessage, TpmResponseMessage, TpmvRequest, TpmvRequestBuild,
