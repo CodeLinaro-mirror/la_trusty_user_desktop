@@ -131,7 +131,16 @@ impl Weaver for PinWeaverImpl {
         key: &[u8],
         value: &[u8],
     ) -> Result<WeaverHalResponse, WeaverTAError> {
-        let delay_schedule = vec![DelayScheduleEntry { attemptCount: 5, delaySecs: 60 }];
+        let delay_schedule = vec![
+            DelayScheduleEntry { attemptCount: 5, delaySecs: 60 },
+            DelayScheduleEntry { attemptCount: 6, delaySecs: 300 },
+            DelayScheduleEntry { attemptCount: 7, delaySecs: 900 },
+            DelayScheduleEntry { attemptCount: 8, delaySecs: 1800 },
+            DelayScheduleEntry { attemptCount: 9, delaySecs: 5400 },
+            DelayScheduleEntry { attemptCount: 10, delaySecs: 14400 },
+            DelayScheduleEntry { attemptCount: 11, delaySecs: 43200 },
+            DelayScheduleEntry { attemptCount: 12, delaySecs: 86400 },
+        ];
 
         let mut key_resize = Vec::with_capacity(32);
         if key.len() < 32 {
@@ -172,10 +181,9 @@ impl Weaver for PinWeaverImpl {
                 })?;
                 Ok(WeaverHalResponse::GetTimeoutResponse { timeout })
             }
-            Err(e) => Err(WeaverTAError::PinweaverError(
-                "Could not perform 'getTimeout'".to_string(),
-                e,
-            )),
+            Err(e) => {
+                Err(WeaverTAError::PinweaverError("Could not perform 'getTimeout'".to_string(), e))
+            }
         }
     }
 }
