@@ -132,14 +132,22 @@ impl Weaver for PinWeaverImpl {
         value: &[u8],
     ) -> Result<WeaverHalResponse, WeaverTAError> {
         let delay_schedule = vec![
-            DelayScheduleEntry { attemptCount: 5, delaySecs: 60 },
-            DelayScheduleEntry { attemptCount: 6, delaySecs: 300 },
-            DelayScheduleEntry { attemptCount: 7, delaySecs: 900 },
-            DelayScheduleEntry { attemptCount: 8, delaySecs: 1800 },
-            DelayScheduleEntry { attemptCount: 9, delaySecs: 5400 },
-            DelayScheduleEntry { attemptCount: 10, delaySecs: 14400 },
-            DelayScheduleEntry { attemptCount: 11, delaySecs: 43200 },
-            DelayScheduleEntry { attemptCount: 12, delaySecs: 86400 },
+            DelayScheduleEntry { attemptCount: 5, delaySecs: 60 }, // 1 minute
+            DelayScheduleEntry { attemptCount: 6, delaySecs: 300 }, // 5 minutes
+            DelayScheduleEntry { attemptCount: 7, delaySecs: 900 }, // 15 minutes
+            DelayScheduleEntry { attemptCount: 8, delaySecs: 1800 }, // 30 minutes
+            DelayScheduleEntry { attemptCount: 9, delaySecs: 5400 }, // 1.5 hours
+            DelayScheduleEntry { attemptCount: 10, delaySecs: 14400 }, // 4 hours
+            DelayScheduleEntry { attemptCount: 11, delaySecs: 43200 }, // 12 hours
+            DelayScheduleEntry { attemptCount: 12, delaySecs: 129600 }, // 36 hours
+            DelayScheduleEntry { attemptCount: 13, delaySecs: 345600 }, // 4 days
+            DelayScheduleEntry { attemptCount: 14, delaySecs: 1123200 }, // 13 days
+            DelayScheduleEntry { attemptCount: 15, delaySecs: 3542400 }, // 41 days
+            DelayScheduleEntry { attemptCount: 16, delaySecs: 10627200 }, // 123 days
+            DelayScheduleEntry { attemptCount: 17, delaySecs: 31536000 }, // 365 days
+            DelayScheduleEntry { attemptCount: 18, delaySecs: 94608000 }, // 3 years
+            DelayScheduleEntry { attemptCount: 19, delaySecs: 283824000 }, // 9 years
+            DelayScheduleEntry { attemptCount: 20, delaySecs: -1 }, // permanent lockout
         ];
 
         let mut key_resize = Vec::with_capacity(32);
