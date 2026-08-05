@@ -20,7 +20,8 @@ package android.desktop.security.pinweaver;
  * An entry in the delay schedule table, configuring rate limiting for a leaf.
  *
  * If attempt #N fails, the entry with the smallest attemptCount ≥ N indicates how long to wait
- * before another authentication attempt is allowed.
+ * before another authentication attempt is allowed. If N is smaller than the first
+ * attemptCount, there is no delay.
  *
  * If there are no entries, rate limiting is disabled for this leaf.
 */
