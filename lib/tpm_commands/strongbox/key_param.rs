@@ -16,7 +16,7 @@
 
 //! Structs and items that define TPM communications with the GSC
 
-use kmr_common::{Error, km_err};
+use kmr_common::{km_err, Error};
 use kmr_wire::keymint::*;
 use kmr_wire::*;
 use std::any::type_name;
@@ -161,6 +161,7 @@ fn serialize<'a>(out: &'a mut [u8], param: &KeyParam) -> &'a mut [u8] {
         | KeyParam::BootPatchlevel(value)
         | KeyParam::MaxUsesPerBoot(value)
         | KeyParam::MinMacLength(value)
+        | KeyParam::MacLength(value)
         | KeyParam::OsPatchlevel(value)
         | KeyParam::OsVersion(value)
         | KeyParam::UserId(value)
@@ -221,7 +222,11 @@ pub fn serialize_key_params_checked<'a>(
     out: &'a mut [u8],
     params: &[KeyParam],
 ) -> Option<&'a mut [u8]> {
-    if out.len() < expected_size(params) { None } else { Some(serialize_key_params(out, params)) }
+    if out.len() < expected_size(params) {
+        None
+    } else {
+        Some(serialize_key_params(out, params))
+    }
 }
 
 fn parse_tag(tag_word: u32) -> Result<(Tag, TagType, usize), Error> {
@@ -290,6 +295,7 @@ fn parse_key_param(buf: &[u32]) -> Result<(KeyParam, &[u32]), Error> {
         Tag::KeySize => (KeyParam::KeySize(KeySizeInBits(buf[1])), 2),
         Tag::MaxUsesPerBoot => (KeyParam::MaxUsesPerBoot(buf[1]), 2),
         Tag::MinMacLength => (KeyParam::MinMacLength(buf[1]), 2),
+        Tag::MacLength => (KeyParam::MacLength(buf[1]), 2),
         Tag::OsPatchlevel => (KeyParam::OsPatchlevel(buf[1]), 2),
         Tag::OsVersion => (KeyParam::OsVersion(buf[1]), 2),
         Tag::UserId => (KeyParam::UserId(buf[1]), 2),
@@ -572,6 +578,7 @@ mod test {
             KeyParam::KeySize(KeySizeInBits(256)),
             KeyParam::Purpose(KeyPurpose::Sign),
             KeyParam::Digest(Digest::Sha256),
+            KeyParam::MacLength(128),
             KeyParam::AllowWhileOnBody,
             KeyParam::UserId(0xF00),
             KeyParam::ApplicationId(vec![0xAA, 0xBB, 0xCC, 0xDD, 0xEE]),
@@ -592,6 +599,9 @@ mod test {
         let view: &[u32] = <[u32] as zerocopy::FromBytes>::ref_from_bytes(&buf)
             .expect("failed to convert buf type");
         ported_gsc_buffer_validation(view);
+
+        let parsed = parse_key_params(&view[1..]).expect("failed to parse key params");
+        assert_eq!(parsed, key_params);
     }
 
     #[test]
