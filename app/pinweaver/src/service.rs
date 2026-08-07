@@ -56,11 +56,7 @@ pub(crate) mod api_to_gsc {
             attempt_count: u32::try_from(entry.attemptCount)
                 .map_err(|_| binder_error::illegal_argument(c"delay schedule entry attemptCount"))?
                 .into(),
-            time_diff: TimeDiff::from_secs(
-                u32::try_from(entry.delaySecs).map_err(|_| {
-                    binder_error::illegal_argument(c"delay schedule entry delaySecs")
-                })?,
-            ),
+            time_diff: TimeDiff::from_secs(entry.delaySecs as u32),
         })
     }
 
@@ -1071,10 +1067,7 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
         let leaf_contents = match ret {
             StorageResponse::StartOp(StartOpResponse {
                 op_data:
-                    StartOpResponseData::TryAuth(StartTryAuthResponseData {
-                        leaf_contents,
-                        ..
-                    }),
+                    StartOpResponseData::TryAuth(StartTryAuthResponseData { leaf_contents, .. }),
                 ..
             }) => leaf_contents,
             StorageResponse::Error(ResponseError::DoesNotExist) => {
@@ -1086,11 +1079,12 @@ impl<Deps: PinWeaverServiceDeps> IPinWeaver for PinWeaverService<Deps> {
             }
         };
 
-        let unimported_leaf_data = tpm_commands::pinweaver::UnimportedLeafData::ref_from_bytes(leaf_contents.as_ref())
-            .map_err(|err| {
-                error!("Failed to parse leaf data: {err:?}");
-                binder_error::pinweaver(c"failed to parse leaf data")
-            })?;
+        let unimported_leaf_data =
+            tpm_commands::pinweaver::UnimportedLeafData::ref_from_bytes(leaf_contents.as_ref())
+                .map_err(|err| {
+                    error!("Failed to parse leaf data: {err:?}");
+                    binder_error::pinweaver(c"failed to parse leaf data")
+                })?;
 
         let pub_len = unimported_leaf_data.header().pub_len() as usize;
         if unimported_leaf_data.data.len() < pub_len {
