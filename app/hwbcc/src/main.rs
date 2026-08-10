@@ -31,11 +31,11 @@ const HWBCC_ACCESSIBLE_UUIDS: [Uuid; 3] = [
     Uuid::new(0x598c7f41, 0x167b, 0x4df6, [0x9c, 0xc3, 0x44, 0x91, 0xb1, 0x19, 0xd3, 0x35]),
 ];
 
-fn log_formatter(record: &log::Record) -> String {
+fn log_formatter(record: &log::Record, writer: &mut dyn std::io::Write) -> std::io::Result<()> {
     // line number should be present, so keeping it simple by just returning a 0.
     let line = record.line().unwrap_or(0);
     let file = record.file().unwrap_or("unknown file");
-    format!("{}: {}:{} {}\n", record.level(), file, line, record.args())
+    writer.write_fmt(format_args!("{}: {}:{} {}\n", record.level(), file, line, record.args()))
 }
 
 fn main() {
