@@ -17,3 +17,4 @@
 //! Stub library to get build working.
 
 pub const GSC_FW_TYPE: &str = "ti50";
+pub const FORCE_UDS_REMOTE_PROVISIONING: bool = false;

@@ -27,6 +27,11 @@ GSC_MAX_MSG_LEN = select(soong_config_variable("gsc", "max_msg_len"), {
     default: "2048",
 })
 
+FORCE_UDS_REMOTE_PROVISIONING = select(soong_config_variable("udsattestation", "force_uds_remote_provisioning"), {
+    "true": "true",
+    default: "false",
+})
+
 genrule {
     name: "desktop_trusty_build_params_rs_src",
     out: ["lib.rs"],
@@ -38,6 +43,8 @@ genrule {
     "    echo '#![allow(missing_docs)]'; " +
     "    echo 'pub const GSC_FW_TYPE: &str = \"" + GSC_FW_TYPE + "\";'; " +
     "    echo 'pub const GSC_MAX_MSG_LEN: usize = " + GSC_MAX_MSG_LEN + ";'; " +
+    "    echo 'pub const FORCE_UDS_REMOTE_PROVISIONING: bool = " +
+    FORCE_UDS_REMOTE_PROVISIONING + ";'; " +
     ") > $(out)",
 }
 
