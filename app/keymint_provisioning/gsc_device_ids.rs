@@ -89,7 +89,7 @@ pub fn provision_device_ids_from_gsc() -> Result<(), TipcError> {
             ids.model = b"Acer Googlebook 14".to_vec();
         }
         // mica EVT devices
-        (b"mica", b"Dell" | b"dell", b"California-DVT1-C1" | b"XPS 13 DX13267" | b"California") => {
+        (b"mica", b"Dell", b"California-DVT1-C1" | b"XPS 13 DX13267" | b"California") => {
             ids.brand = b"Dell".to_vec();
             ids.model = b"XPS Googlebook".to_vec();
         }
