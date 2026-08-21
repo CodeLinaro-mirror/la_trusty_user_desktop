@@ -60,6 +60,11 @@ pub fn keymint_ta(
     let mut ta = KeyMintTa::new_with_config(hw_info, rpc_info, imp, dev, config);
     let hm = GscDeviceHmac { key: kmr_common::crypto::hmac::Key(auth_token_key_seed.to_vec()) };
     ta.set_device_hmac(alloc::boxed::Box::new(hm));
+
+    if !desktop_trusty_build_params::KEYMINT_ROT_NONSECURE {
+        let info = boot_info::boot_info_from_dt().expect("failed to load boot info from DT");
+        ta.set_boot_info(info).expect("failed to set boot info");
+    }
     ta
 }
 

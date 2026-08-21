@@ -18,3 +18,5 @@
 
 pub const GSC_FW_TYPE: &str = "ti50";
 pub const FORCE_UDS_REMOTE_PROVISIONING: bool = false;
+pub const VENDOR_SECURITY_PATCH: &str = "2026-06-05";
+pub const KEYMINT_ROT_NONSECURE: bool = true;
