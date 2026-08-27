@@ -40,7 +40,7 @@ VENDOR_SECURITY_PATCH = select(soong_config_variable("trusty_system_vm", "vendor
 KEYMINT_ROT_NONSECURE = select(soong_config_variable("trusty_system_vm", "keymint_rot_nonsecure"), {
     true: "true",
     false: "false",
-    default: "true",
+    default: "false",
 })
 
 genrule {
