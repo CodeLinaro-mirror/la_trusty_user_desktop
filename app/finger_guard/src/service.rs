@@ -284,7 +284,7 @@ struct ServiceState<T> {
 // of the references. Currently you cannot have multiple fields with the same name across different
 // objects, because handling collisions would significantly complicate the macro implementation.
 macro_rules! lock_state {
-    ($($state:expr_2021, $($field:ident),+);+) => {
+    ($($state:expr, $($field:ident),+);+) => {
         {
             $(
             let state = &($state);
